@@ -64,11 +64,14 @@ fn a_monitor_serves_what_the_radio_gives_it() {
     let mut m = Monitor::start("127.0.0.1:0".parse().unwrap(), "narrow").unwrap();
     m.audio(0, false, &vec![0.0; 4800]);
     m.modem_step(Duration::from_millis(4));
-    m.publish([
-        ApiEvent::VfmBusy { t: WireTime(4800), busy: true },
-        ApiEvent::Gap { t: WireTime(9600) },
-        ApiEvent::Warning { code: "rx_level".into(), text: "loud".into() },
-    ]);
+    m.publish(
+        [
+            ApiEvent::VfmBusy { t: WireTime(4800), busy: true },
+            ApiEvent::Gap { t: WireTime(9600) },
+            ApiEvent::Warning { code: "rx_level".into(), text: "loud".into() },
+        ],
+        [],
+    );
     m.audio(9600, true, &vec![0.0; 4800]);
     let link = LinkView { state: Link::Listening, ..LinkView::default() };
     m.publish_status(14_400, &link, 1, 4800);
@@ -83,6 +86,62 @@ fn a_monitor_serves_what_the_radio_gives_it() {
         |k: &str| v[k].as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
     assert_eq!(types("recent"), ["Gap", "Warning"]);
     assert_eq!(types("vfm_recent"), ["VfmBusy"]);
+}
+
+#[test]
+fn a_constellation_carries_the_number_of_its_bursts_event() {
+    use tungstenite::Message;
+    use vardefm_api::constellation::{Constellation, ConstellationFrame};
+    use vardefm_api::wire::{Envelope, StreamHeader, VfmBurstRx};
+    use vardefm_dsp::Complex32;
+
+    let mut m = Monitor::start("127.0.0.1:0".parse().unwrap(), "narrow").unwrap();
+    let addr = m.local_addr();
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut ws = tungstenite::client(format!("ws://{addr}/v1/stream"), tcp).unwrap().0;
+
+    // Two bursts at the same `t`: only their numbers tell their frames apart.
+    let rx = |ncw| {
+        ApiEvent::VfmBurstRx(VfmBurstRx {
+            t: WireTime(9600),
+            t_end: WireTime(19_200),
+            kind: "Data".into(),
+            level: Some(0),
+            ncw,
+            cw_ok: ncw,
+            snr_db: 20.0,
+            peak_dbfs: -6.0,
+        })
+    };
+    let symbols = vec![vec![Complex32::new(1.0, 0.0)]];
+    let frame = |ncw| {
+        Constellation { t: WireTime(9600), level: 0, ncw, bits_per_symbol: 1, carriers: &[3], symbols: &symbols }
+            .encode(u64::from(ncw))
+    };
+    let busy = ApiEvent::VfmBusy { t: WireTime(100), busy: true };
+    m.publish([busy, rx(1), rx(2)], [(1, frame(1)), (2, frame(2))]);
+
+    let (mut events, mut frames) = (Vec::new(), Vec::new());
+    while frames.len() < 2 || events.len() < 3 {
+        match ws.read().unwrap() {
+            Message::Text(t) => {
+                let e: Envelope = serde_json::from_str(t.as_str()).unwrap();
+                // Numbered events only, with the codewords of a burst to tell bursts apart.
+                if let Some(seq) = e.seq {
+                    events.push((seq, if let ApiEvent::VfmBurstRx(rx) = e.event { rx.ncw } else { 0 }));
+                }
+            }
+            Message::Binary(b) => {
+                let (_, payload) = StreamHeader::decode(&b).unwrap();
+                let f = ConstellationFrame::decode(payload).unwrap();
+                frames.push((f.burst, f.ncw));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(events, [(1, 0), (2, 1), (3, 2)]);
+    assert_eq!(frames, [(2, 1), (3, 2)]);
 }
 
 #[test]

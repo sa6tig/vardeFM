@@ -2,7 +2,7 @@
 //! burst, on vardeFM's own stream [`STREAM_VFM_CONSTELLATION`].
 //!
 //! After the 8-byte [`StreamHeader`] (whose `t_low` is the burst's `t`, as in its `VfmBurstRx`)
-//! comes an 8-byte payload header and then 3 bytes per point:
+//! comes a 16-byte payload header and then 3 bytes per point:
 //!
 //! | Offset | Type | Field |
 //! |---|---|---|
@@ -13,7 +13,11 @@
 //! | 4 | `u16` LE | points |
 //! | 6 | `u8` | data carriers per OFDM symbol |
 //! | 7 | `u8` | 0 |
-//! | 8 + 3n | `i8`, `i8`, `u8` | point `n`: in-phase, quadrature, carrier |
+//! | 8 | `u64` LE | `seq` of the burst's `VfmBurstRx` |
+//! | 16 + 3n | `i8`, `i8`, `u8` | point `n`: in-phase, quadrature, carrier |
+//!
+//! The `seq` names the burst for certain; two bursts may share a `t_low`, such as one heard
+//! nearly 25 hours after the other.
 //!
 //! The points are whole OFDM symbols, in order, each carrier by carrier. A long burst is
 //! thinned to at most [`MAX_POINTS`] by keeping every k-th OFDM symbol, so every carrier stays
@@ -29,7 +33,7 @@ use serde::{Deserialize, Serialize};
 pub const STREAM_VFM_CONSTELLATION: u8 = 2;
 
 /// Payload format of a constellation frame, as described in this module.
-pub const FORMAT_VFM_CONSTELLATION: u8 = 1;
+pub const FORMAT_VFM_CONSTELLATION: u8 = 2;
 
 /// Most points in a frame.
 pub const MAX_POINTS: usize = 2048;
@@ -39,7 +43,10 @@ pub const MAX_POINTS: usize = 2048;
 pub const SCALE: u8 = 48;
 
 /// Length of the payload header.
-pub const PAYLOAD_HEADER_LEN: usize = 8;
+pub const PAYLOAD_HEADER_LEN: usize = 16;
+
+/// Where the burst's `seq` sits in a frame, counted from the start of its [`StreamHeader`].
+const BURST_AT: usize = StreamHeader::LEN + 8;
 
 /// What a client needs to read constellation frames; sent in `Hello` as `vfm_constellation`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +88,8 @@ pub struct Constellation<'a> {
 }
 
 impl Constellation<'_> {
-    /// The binary frame, with sequence number `seq`.
+    /// The binary frame, with sequence number `seq` and the burst's `seq` as 0: the burst's
+    /// event is numbered only when it is published, and [`set_burst`] fills it in then.
     pub fn encode(&self, seq: u64) -> Vec<u8> {
         // (position in a symbol, carrier index): at most 255, so a symbol is at most 255 points.
         let columns: Vec<(usize, u8)> = self
@@ -108,8 +116,17 @@ impl Constellation<'_> {
         frame.extend_from_slice(&StreamHeader::vfm_constellation(seq, self.t).encode());
         let carriers = columns.len() as u8;
         frame.extend_from_slice(&[self.level, self.ncw, SCALE, self.bits_per_symbol, p0, p1, carriers, 0]);
+        frame.extend_from_slice(&0u64.to_le_bytes());
         frame.extend_from_slice(&points);
         frame
+    }
+}
+
+/// Writes the `seq` of the burst's `VfmBurstRx` into a frame [`Constellation::encode`] made.
+/// A frame too short to be one is left alone.
+pub fn set_burst(frame: &mut [u8], seq: u64) {
+    if let Some(at) = frame.get_mut(BURST_AT..BURST_AT + 8) {
+        at.copy_from_slice(&seq.to_le_bytes());
     }
 }
 
@@ -134,6 +151,8 @@ pub struct ConstellationFrame {
     pub scale: u8,
     pub bits_per_symbol: u8,
     pub data_carriers: u8,
+    /// `seq` of the burst's `VfmBurstRx`.
+    pub burst: u64,
     pub points: Vec<Point>,
 }
 
@@ -142,13 +161,15 @@ impl ConstellationFrame {
     /// point count does not match its length.
     pub fn decode(payload: &[u8]) -> Option<Self> {
         let (&[level, ncw, scale, bits_per_symbol, p0, p1, data_carriers, _], rest) = payload.split_first_chunk()?;
+        let (&burst, rest) = rest.split_first_chunk::<8>()?;
+        let burst = u64::from_le_bytes(burst);
         let n = usize::from(u16::from_le_bytes([p0, p1]));
         if rest.len() != 3 * n {
             return None;
         }
         let points =
             rest.as_chunks::<3>().0.iter().map(|&[i, q, carrier]| Point { i: i as i8, q: q as i8, carrier }).collect();
-        Some(Self { level, ncw, scale, bits_per_symbol, data_carriers, points })
+        Some(Self { level, ncw, scale, bits_per_symbol, data_carriers, burst, points })
     }
 }
 

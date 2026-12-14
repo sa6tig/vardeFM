@@ -2288,6 +2288,7 @@ version = "0.3.1"
 dependencies = [
  "hound",
  "serde_json",
+ "tungstenite",
  "vardefm-api",
  "vardefm-audio",
  "vardefm-dsp",

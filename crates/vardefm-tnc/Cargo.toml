@@ -16,3 +16,4 @@ vardefm-ptt.workspace = true
 vardefm-api.workspace = true
 [dev-dependencies]
 serde_json.workspace = true
+tungstenite.workspace = true

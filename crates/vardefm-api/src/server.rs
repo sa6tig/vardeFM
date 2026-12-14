@@ -154,11 +154,15 @@ impl ApiServer {
     /// Numbers an event, sends it to the stream clients and keeps it for `GET /v1/status`. A
     /// `Status` goes to [`publish_status`](Self::publish_status); a `Hello` is the server's own
     /// and is ignored. A client whose outbox is full does not get the event: the gap in the
-    /// numbers it receives tells it so.
-    pub fn publish_event(&self, event: ApiEvent) {
+    /// numbers it receives tells it so. Returns the event's number; `None` for a `Hello` or a
+    /// `Status`, which are not numbered.
+    pub fn publish_event(&self, event: ApiEvent) -> Option<u64> {
         match event {
-            ApiEvent::Hello(_) => return,
-            ApiEvent::Status(status) => return self.publish_status(status),
+            ApiEvent::Hello(_) => return None,
+            ApiEvent::Status(status) => {
+                self.publish_status(status);
+                return None;
+            }
             _ => {}
         }
         // Held while the event reaches the outboxes, so numbers go out in order whoever publishes.
@@ -176,6 +180,7 @@ impl ApiServer {
                 o.events.push_back(text.clone());
             }
         });
+        Some(seq)
     }
 
     /// Sends a waterfall row to the stream clients as a binary frame, as

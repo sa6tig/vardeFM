@@ -436,8 +436,8 @@ struct Call {
     rx: VfmBurstRx,
     /// B's events.
     events: Vec<ApiEvent>,
-    /// B's constellation frames.
-    constellations: Vec<Vec<u8>>,
+    /// B's constellation frames, each with the index in `events` of its burst's event.
+    constellations: Vec<(usize, Vec<u8>)>,
     /// The step in which B decoded the burst.
     decoded_in: usize,
     b: RadioEngine<FakeOut>,
@@ -465,8 +465,8 @@ fn a_calls_b(gaps: &[(usize, u64)], keep: bool) -> Call {
         if decoded_in.is_none() && b.events.iter().any(|e| matches!(e, ApiEvent::VfmBurstRx(_))) {
             decoded_in = Some(step);
         }
+        constellations.extend(b.constellations.drain(..).map(|(i, f)| (events.len() + i, f)));
         events.append(&mut b.events);
-        constellations.append(&mut b.constellations);
         // A's card starts playing the burst in this tick; B hears that in its next step.
         if sent.is_none() {
             if let Some(ApiEvent::VfmBurstTx(t)) = a.events.first() {
@@ -565,7 +565,9 @@ fn a_received_burst_has_its_constellation() {
 
     let call = a_calls_b(&[(0, 4321)], true);
     assert_eq!(call.constellations.len(), 1);
-    let (header, payload) = StreamHeader::decode(&call.constellations[0]).unwrap();
+    let (event, frame) = &call.constellations[0];
+    assert_eq!(call.events[*event], ApiEvent::VfmBurstRx(call.rx.clone()), "paired with its burst's event");
+    let (header, payload) = StreamHeader::decode(frame).unwrap();
     assert_eq!((header.stream, header.seq, header.t_low), (STREAM_VFM_CONSTELLATION, 0, call.rx.t.0 as u32));
     let f = ConstellationFrame::decode(payload).unwrap();
     let modem = call.b.station.modem();
