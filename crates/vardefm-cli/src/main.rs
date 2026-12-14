@@ -118,7 +118,7 @@ enum Cmd {
         /// Output channel: left, right or both
         #[arg(long, default_value = "both")]
         out_channel: Channel,
-        /// PTT: none, vox, cm108[:<gpio>][@<path>], rts:<port>, dtr:<port>, -rts:<port>, rigctld[:<host>:<port>], gpio:<pin>
+        /// PTT: none, vox, cm108[:<gpio>][@<path>], rts:<port>, dtr:<port>, -rts:<port>, rigctld[:<host>:<port>], gpio:<pin>, tci[:<host>:<port>]
         #[arg(long, default_value = "none")]
         ptt: String,
         /// Leader before each burst, seconds (radio key-up time plus margin)

@@ -7,6 +7,7 @@
 //! | `rts:<port>` / `dtr:<port>` | Serial control line, e.g. `rts:COM5`, `dtr:/dev/ttyUSB0`. Prefix `-` to invert (`-rts:COM5`). |
 //! | `rigctld[:<host>:<port>]` | Hamlib's rigctld (CAT), default `localhost:4532`. |
 //! | `gpio:<n>` / `gpio:<chip>:<line>` | Linux GPIO pin, e.g. `gpio:17` on a Raspberry Pi. Prefix `-` to invert. |
+//! | `tci[:<host>:<port>]` | TCI (wfview, ExpertSDR), default `127.0.0.1:50001`. See [`tci`]. |
 //!
 //! The CM108 method follows Dire Wolf's `cm108.c` (WB2OSZ, GPL-2.0-or-later):
 //! the supported USB IDs, the GPIO numbering and the HID output report
@@ -14,9 +15,11 @@
 
 mod cm108;
 mod gpio;
+pub mod tci;
 
 pub use cm108::{find_cm108, is_cm108_family, Cm108, HidDeviceInfo};
 pub use gpio::GpioLine;
+pub use tci::TciPtt;
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
@@ -38,6 +41,7 @@ pub enum PttSpec {
     Serial { port: String, line: SerialLine, invert: bool },
     Rigctld { addr: String },
     Gpio { line: GpioLine, invert: bool },
+    Tci { addr: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,8 +106,18 @@ impl FromStr for PttSpec {
             };
             return Ok(Self::Rigctld { addr });
         }
+        if lower == "tci" {
+            return Ok(Self::Tci { addr: tci::DEFAULT_ADDR.into() });
+        }
+        if lower.starts_with("tci:") {
+            let addr = &s[4..];
+            if addr.is_empty() {
+                return Err(format!("expected tci[:<host>:<port>], got '{s}'"));
+            }
+            return Ok(Self::Tci { addr: addr.to_string() });
+        }
         Err(format!(
-            "unknown PTT '{s}'; use none, vox, cm108[:<gpio>][@<path>], rts:<port>, dtr:<port>, rigctld[:<host>:<port>] or gpio:<pin>"
+            "unknown PTT '{s}'; use none, vox, cm108[:<gpio>][@<path>], rts:<port>, dtr:<port>, rigctld[:<host>:<port>], gpio:<pin> or tci[:<host>:<port>]"
         ))
     }
 }
@@ -121,6 +135,7 @@ impl fmt::Display for PttSpec {
             }
             Self::Rigctld { addr } => write!(f, "rigctld at {addr}"),
             Self::Gpio { line, invert } => write!(f, "{}{line}", if *invert { "inverted " } else { "" }),
+            Self::Tci { addr } => write!(f, "TCI at ws://{addr}/"),
         }
     }
 }
@@ -133,6 +148,7 @@ pub fn open(spec: &PttSpec) -> io::Result<Box<dyn Ptt>> {
         PttSpec::Serial { port, line, invert } => Box::new(SerialPtt::open(port, *line, *invert)?),
         PttSpec::Rigctld { addr } => Box::new(Rigctld::open(addr)?),
         PttSpec::Gpio { line, invert } => gpio::open(line, *invert)?,
+        PttSpec::Tci { addr } => Box::new(TciPtt::open(addr)?),
     };
     p.set(false)?;
     Ok(p)
@@ -279,7 +295,11 @@ mod tests {
             "-GPIO:gpiochip4:23".parse(),
             Ok(PttSpec::Gpio { line: GpioLine::ChipLine { chip: "gpiochip4".into(), offset: 23 }, invert: true })
         );
-        for bad in ["cm108:9", "cm108x", "rts:", "foo", "rigctld:", "gpio:", "gpio:x", "gpio::3", "gpio:chip:"] {
+        assert_eq!("TCI".parse(), Ok(PttSpec::Tci { addr: "127.0.0.1:50001".into() }));
+        assert_eq!("tci:Shack-PC:50001".parse(), Ok(PttSpec::Tci { addr: "Shack-PC:50001".into() }));
+        for bad in
+            ["cm108:9", "cm108x", "rts:", "foo", "rigctld:", "gpio:", "gpio:x", "gpio::3", "gpio:chip:", "tci:", "tcix"]
+        {
             assert!(bad.parse::<PttSpec>().is_err(), "{bad}");
         }
     }
