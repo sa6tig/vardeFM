@@ -10,14 +10,16 @@ use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 use std::sync::Arc;
 
-/// Samples at 48 kHz in one transform.
+use crate::wire::RATE_HZ;
+
+/// Samples at [`RATE_HZ`] in one transform.
 pub const WINDOW: usize = 4096;
-/// Samples at 48 kHz from one row to the next: 10 rows per second.
+/// Samples at [`RATE_HZ`] from one row to the next: 10 rows per second.
 pub const HOP: usize = 4800;
 /// Rows per second.
-pub const ROWS_PER_S: f32 = 48_000.0 / HOP as f32;
+pub const ROWS_PER_S: f32 = RATE_HZ as f32 / HOP as f32;
 /// Spacing of the bins of a row, in Hz.
-pub const BIN_HZ: f32 = 48_000.0 / WINDOW as f32;
+pub const BIN_HZ: f32 = RATE_HZ as f32 / WINDOW as f32;
 /// Most bins a row can have: 0 Hz to half the sample rate.
 pub const MAX_BINS: usize = WINDOW / 2 + 1;
 /// Level of value 0 in a row, in dBFS; anything lower also reads 0.
@@ -25,7 +27,7 @@ pub const DB_FLOOR: f32 = -127.5;
 /// Level per value step in a row, in dB. A value `v` is `DB_FLOOR + v * DB_STEP` dBFS.
 pub const DB_STEP: f32 = 0.5;
 
-/// Bins for the narrow mode: 0 to 3000 Hz, the usual count for this API. The carriers end at 2672 Hz.
+/// Bins for the narrow mode: 0 to 3000 Hz. The carriers end at 2672 Hz.
 pub const NARROW_BINS: u16 = 257;
 /// Bins for the wide mode: 0 to 7500 Hz. The carriers end at 6000 Hz and the transmit low-pass
 /// at 6900 Hz.

@@ -1,9 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Envelope",
-  "description": "The wire form of an `ApiEvent`: `{\"v\":1,\"type\":...}`.",
+  "description": "The wire form of an `ApiEvent`: `{\"v\":1,\"seq\":5,\"type\":...}`. Gaps and warnings carry `seq`; `Hello` and `Status` do not.",
   "type": "object",
   "properties": {
+    "seq": {
+      "description": "Event number: events published since the server started, counted from 1. A gap means events were lost.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 1
+    },
     "v": {
       "description": "`API_VERSION` of the sender.",
       "type": "integer",
@@ -56,7 +62,8 @@
       },
       "required": [
         "type",
-        "t"
+        "t",
+        "seq"
       ]
     },
     {
@@ -79,7 +86,8 @@
       "required": [
         "type",
         "code",
-        "text"
+        "text",
+        "seq"
       ]
     }
   ],
@@ -120,6 +128,13 @@
           "description": "Modem mode the server runs, such as `vardefm-narrow`.",
           "type": "string"
         },
+        "rate_hz": {
+          "description": "Samples per second of the receive clock that every `WireTime` counts.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
         "server": {
           "description": "Server name and version.",
           "type": "string"
@@ -132,6 +147,7 @@
       "required": [
         "server",
         "mode",
+        "rate_hz",
         "waterfall"
       ]
     },
@@ -259,6 +275,12 @@
           "format": "uint64",
           "minimum": 0
         },
+        "last_seq": {
+          "description": "Number of the last event published before this status, 0 before the first. A stream client has by now received every event up to it that it will ever receive, so a number up to here that it has not seen was lost.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "link": {
           "description": "The ARQ session.",
           "anyOf": [
@@ -328,7 +350,8 @@
         "gaps",
         "events_dropped",
         "rows_dropped",
-        "client_rows_dropped"
+        "client_rows_dropped",
+        "last_seq"
       ]
     },
     "WaterfallFormat": {
@@ -388,7 +411,7 @@
       ]
     },
     "WireTime": {
-      "description": "A time on the 48 kHz receive clock, in samples since the radio started.",
+      "description": "A time on the receive clock, in samples since the radio started; `Hello.rate_hz` samples a second.",
       "type": "integer",
       "format": "uint64",
       "minimum": 0

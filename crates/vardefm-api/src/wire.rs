@@ -1,15 +1,16 @@
 //! The messages of the API, wire version 1.
 //!
-//! The shared messages ([`Hello`], [`Status`], `Gap`, `Warning`), the [`Envelope`], the
-//! [`StatusSnapshot`] and the [`StreamHeader`] are the API's shared messages, described by
-//! `docs/api/envelope.schema.json` and `docs/api/status.schema.json`.
+//! The core messages ([`Hello`], [`Status`], `Gap`, `Warning`), the [`Envelope`], the
+//! [`StatusSnapshot`] and the [`StreamHeader`] are described by `docs/api/envelope.schema.json`
+//! and `docs/api/status.schema.json`.
 //!
-//! vardeFM's own messages are named `Vfm...` and described by `docs/api/vardefm-events.schema.json`.
-//! A client that does not know them skips them.
+//! The burst and busy messages are named `Vfm...` and described by
+//! `docs/api/vardefm-events.schema.json`. A client skips messages it does not know.
 //!
 //! Every float is written finite: NaN and infinity go out as 0, because JSON has no such numbers
 //! and serde_json would write `null`, which the schemas refuse.
 
+use crate::constellation::{VfmConstellationFormat, FORMAT_VFM_CONSTELLATION, STREAM_VFM_CONSTELLATION};
 use crate::waterfall::{self, Waterfall};
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -23,6 +24,9 @@ pub const STREAM_WATERFALL: u8 = 1;
 /// Payload format of a waterfall row in a [`StreamHeader`]: one `u8` per bin, as a
 /// [`WaterfallFormat`] describes.
 pub const FORMAT_WATERFALL_U8: u8 = 1;
+
+/// Samples per second of the receive clock that every [`WireTime`] counts, as sent in [`Hello`].
+pub const RATE_HZ: u32 = 48_000;
 
 /// Server name and version, as sent in [`Hello`].
 pub const SERVER: &str = concat!("vardefm ", env!("CARGO_PKG_VERSION"));
@@ -45,7 +49,8 @@ pub fn mode_name(mode: &str) -> String {
     format!("vardefm-{mode}")
 }
 
-/// A time on the 48 kHz receive clock, in samples since the radio started.
+/// A time on the receive clock, in samples since the radio started; [`Hello::rate_hz`] samples a
+/// second.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct WireTime(pub u64);
@@ -96,15 +101,27 @@ pub struct Hello {
     pub server: String,
     /// Modem mode the server runs: `vardefm-narrow` or `vardefm-wide`.
     pub mode: String,
+    /// Samples per second of the receive clock that every [`WireTime`] counts.
+    pub rate_hz: u32,
     /// Format of the binary waterfall frames.
     pub waterfall: WaterfallFormat,
+    /// Format of vardeFM's constellation frames. A client that does not know the key ignores
+    /// it, and skips the frames by their stream id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vfm_constellation: Option<VfmConstellationFormat>,
 }
 
 impl Hello {
     /// The `Hello` of this server for `mode` (`narrow` or `wide`), describing the rows of
     /// `waterfall`.
     pub fn new(mode: &str, waterfall: &Waterfall) -> Self {
-        Self { server: SERVER.to_owned(), mode: mode_name(mode), waterfall: WaterfallFormat::of(waterfall) }
+        Self {
+            server: SERVER.to_owned(),
+            mode: mode_name(mode),
+            rate_hz: RATE_HZ,
+            waterfall: WaterfallFormat::of(waterfall),
+            vfm_constellation: Some(VfmConstellationFormat::current()),
+        }
     }
 }
 
@@ -144,6 +161,10 @@ pub struct Status {
     pub rows_dropped: u64,
     /// Waterfall rows dropped because a client was slow, over all clients.
     pub client_rows_dropped: u64,
+    /// Number of the last event published before this status, 0 before the first. A stream
+    /// client has by now received every event up to it that it will ever receive, so a number up
+    /// to here that it has not seen was lost.
+    pub last_seq: u64,
     /// Scheduling of the audio backend's capture thread.
     #[serde(default)]
     pub capture_priority: CallbackPriority,
@@ -283,34 +304,52 @@ pub enum ApiEvent {
 }
 
 impl ApiEvent {
-    /// True for vardeFM's own messages, which other servers do not send.
+    /// True for the burst and busy messages, named `Vfm...`.
     pub fn is_vfm(&self) -> bool {
         matches!(self, Self::VfmBurstRx(_) | Self::VfmBurstTx(_) | Self::VfmBusy { .. })
     }
 }
 
-/// The wire form of an [`ApiEvent`]: `{"v":1,"type":...}`.
+/// The wire form of an [`ApiEvent`]: `{"v":1,"seq":5,"type":...}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     /// [`API_VERSION`] of the sender.
     pub v: u16,
+    /// The event's number: events published since the server started, counted from 1, so a
+    /// client sees from a gap that it lost events. Absent on `Hello` and `Status`, which are not
+    /// numbered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     /// The message.
     #[serde(flatten)]
     pub event: ApiEvent,
 }
 
 impl Envelope {
-    /// Wraps `event` at the current [`API_VERSION`].
+    /// Wraps `event` at the current [`API_VERSION`], without a number.
     pub const fn new(event: ApiEvent) -> Self {
-        Self { v: API_VERSION, event }
+        Self { v: API_VERSION, seq: None, event }
     }
+
+    /// Wraps event number `seq`.
+    pub const fn numbered(seq: u64, event: ApiEvent) -> Self {
+        Self { v: API_VERSION, seq: Some(seq), event }
+    }
+}
+
+/// An event of the past and its number, as in [`Envelope::seq`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Numbered {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub event: ApiEvent,
 }
 
 /// Answer to `GET /v1/status`.
 ///
-/// The status schema types every entry of `recent`, so a `Vfm...` message there would make a
-/// client that knows only the shared messages refuse the whole answer. vardeFM's own messages go
-/// in `vfm_recent` instead, a field such a client does not read.
+/// Gaps and warnings are kept apart from the far more frequent burst and busy events, so that a
+/// busy minute on air does not push the last warning out. Merging the two lists by `seq` gives
+/// the order they were published in.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     /// [`API_VERSION`] of the sender.
@@ -318,23 +357,22 @@ pub struct StatusSnapshot {
     /// Latest counters.
     pub status: Status,
     /// Latest gap and warning events, oldest first.
-    pub recent: Vec<ApiEvent>,
+    pub recent: Vec<Numbered>,
     /// Latest `Vfm...` events, oldest first.
-    #[serde(default)]
-    pub vfm_recent: Vec<ApiEvent>,
+    pub vfm_recent: Vec<Numbered>,
 }
 
 impl StatusSnapshot {
-    /// The answer for `status` and the recent `events`, oldest first. Each event goes in the list
-    /// it belongs in: `Vfm...` events in `vfm_recent`, gaps and warnings in `recent`. `Hello` and
-    /// `Status` are not events of the past and are left out.
-    pub fn new(status: Status, events: impl IntoIterator<Item = ApiEvent>) -> Self {
+    /// The answer for `status` and the recent numbered `events`, oldest first. Each event goes in
+    /// the list it belongs in: `Vfm...` events in `vfm_recent`, gaps and warnings in `recent`.
+    /// `Hello` and `Status` are not events of the past and are left out.
+    pub fn new(status: Status, events: impl IntoIterator<Item = Numbered>) -> Self {
         let (mut recent, mut vfm_recent) = (Vec::new(), Vec::new());
-        for event in events {
-            match event {
+        for n in events {
+            match n.event {
                 ApiEvent::Hello(_) | ApiEvent::Status(_) => {}
-                e if e.is_vfm() => vfm_recent.push(e),
-                e => recent.push(e),
+                ref e if e.is_vfm() => vfm_recent.push(n),
+                _ => recent.push(n),
             }
         }
         Self { v: API_VERSION, status, recent, vfm_recent }
@@ -369,6 +407,11 @@ impl StreamHeader {
     /// The header of a waterfall row.
     pub fn waterfall(seq: u64, t: WireTime) -> Self {
         Self { stream: STREAM_WATERFALL, format: FORMAT_WATERFALL_U8, seq: seq as u16, t_low: t.0 as u32 }
+    }
+
+    /// The header of a constellation frame for the burst at `t`.
+    pub fn vfm_constellation(seq: u64, t: WireTime) -> Self {
+        Self { stream: STREAM_VFM_CONSTELLATION, format: FORMAT_VFM_CONSTELLATION, seq: seq as u16, t_low: t.0 as u32 }
     }
 
     /// The header's bytes.

@@ -2,8 +2,8 @@ use super::*;
 use crate::waterfall::{bins_for_mode, HOP};
 use serde_json::{json, Value};
 
-const SHARED_ENVELOPE: &str = include_str!("../../../../docs/api/envelope.schema.json");
-const SHARED_STATUS: &str = include_str!("../../../../docs/api/status.schema.json");
+const CORE_ENVELOPE: &str = include_str!("../../../../docs/api/envelope.schema.json");
+const CORE_STATUS: &str = include_str!("../../../../docs/api/status.schema.json");
 const VFM_EVENTS: &str = include_str!("../../../../docs/api/vardefm-events.schema.json");
 
 fn validator(schema: &str) -> jsonschema::Validator {
@@ -11,8 +11,8 @@ fn validator(schema: &str) -> jsonschema::Validator {
     jsonschema::validator_for(&schema).unwrap()
 }
 
-/// One of every shared message.
-fn shared_events() -> Vec<ApiEvent> {
+/// One of every core message.
+fn core_events() -> Vec<ApiEvent> {
     vec![
         ApiEvent::Hello(hello("narrow")),
         ApiEvent::Hello(hello("wide")),
@@ -32,6 +32,7 @@ fn shared_events() -> Vec<ApiEvent> {
             events_dropped: 7,
             rows_dropped: 8,
             client_rows_dropped: 9,
+            last_seq: 10,
             capture_priority: CallbackPriority::Realtime,
             link: None,
         }),
@@ -85,18 +86,28 @@ fn hello(mode: &str) -> Hello {
     Hello::new(mode, &Waterfall::new(bins_for_mode(mode).unwrap().into()))
 }
 
+/// The event as the server sends it: numbered, unless it is a `Hello` or a `Status`.
 fn wire(event: ApiEvent) -> Value {
-    serde_json::to_value(Envelope::new(event)).unwrap()
+    let envelope = match event {
+        ApiEvent::Hello(_) | ApiEvent::Status(_) => Envelope::new(event),
+        _ => Envelope::numbered(7, event),
+    };
+    serde_json::to_value(envelope).unwrap()
+}
+
+/// `events` numbered from 1, as the server keeps them.
+fn numbered(events: Vec<ApiEvent>) -> Vec<Numbered> {
+    events.into_iter().zip(1..).map(|(event, seq)| Numbered { seq, event }).collect()
 }
 
 #[test]
-fn shared_messages_fit_the_shared_schema_and_round_trip() {
-    let shared = validator(SHARED_ENVELOPE);
-    for event in shared_events() {
+fn core_messages_fit_the_core_schema_and_round_trip() {
+    let core = validator(CORE_ENVELOPE);
+    for event in core_events() {
         assert!(!event.is_vfm());
         let json = wire(event.clone());
         assert_eq!(json["v"], 1);
-        assert!(shared.is_valid(&json), "{json}");
+        assert!(core.is_valid(&json), "{json}");
         let back: Envelope = serde_json::from_value(json).unwrap();
         assert_eq!(back.event, event);
     }
@@ -116,30 +127,53 @@ fn vfm_messages_fit_their_own_schema_and_round_trip() {
 }
 
 #[test]
-fn a_client_of_the_shared_messages_cannot_mistake_a_vfm_message_for_one() {
-    // Such a client skips any message its types refuse; the shared schema stands for them.
-    let shared = validator(SHARED_ENVELOPE);
+fn the_core_schema_refuses_a_vfm_message() {
+    let core = validator(CORE_ENVELOPE);
     for event in vfm_events() {
         let json = wire(event);
-        assert!(!shared.is_valid(&json), "{json}");
+        assert!(!core.is_valid(&json), "{json}");
     }
+}
+
+#[test]
+fn events_carry_their_number_and_hello_and_status_none() {
+    let core = validator(CORE_ENVELOPE);
+    for event in core_events() {
+        let json = wire(event.clone());
+        let numbered = !matches!(event, ApiEvent::Hello(_) | ApiEvent::Status(_));
+        assert_eq!(json.get("seq").is_some(), numbered, "{json}");
+        let back: Envelope = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.seq, numbered.then_some(7));
+        if numbered {
+            // A gap or warning without its number is not one the server sends.
+            let mut bare = json;
+            bare.as_object_mut().unwrap().remove("seq");
+            assert!(!core.is_valid(&bare), "{bare}");
+        }
+    }
+    let vfm = validator(VFM_EVENTS);
+    let mut bare = wire(vfm_events().remove(0));
+    assert_eq!(bare["seq"], 7);
+    bare.as_object_mut().unwrap().remove("seq");
+    assert!(!vfm.is_valid(&bare));
+    assert!(!core.is_valid(&json!({"v": 1, "seq": 0, "type": "Gap", "t": 1})), "numbers start at 1");
 }
 
 #[test]
 fn the_vfm_schema_refuses_what_is_not_one_of_its_messages() {
     let vfm = validator(VFM_EVENTS);
-    for event in shared_events() {
+    for event in core_events() {
         assert!(!vfm.is_valid(&wire(event)));
     }
-    let good = json!({"v": 1, "type": "VfmBusy", "t": 5, "busy": true});
+    let good = json!({"v": 1, "seq": 3, "type": "VfmBusy", "t": 5, "busy": true});
     assert!(vfm.is_valid(&good));
     for bad in [
-        json!({"type": "VfmBusy", "t": 5, "busy": true}),
-        json!({"v": 1, "type": "VfmBusy", "busy": true}),
-        json!({"v": 1, "type": "VfmBusy", "t": -1, "busy": true}),
-        json!({"v": 1, "type": "VfmBurstRx", "t": 0, "t_end": 0, "kind": "Data", "ncw": 1, "cw_ok": 1,
+        json!({"seq": 3, "type": "VfmBusy", "t": 5, "busy": true}),
+        json!({"v": 1, "seq": 3, "type": "VfmBusy", "busy": true}),
+        json!({"v": 1, "seq": 3, "type": "VfmBusy", "t": -1, "busy": true}),
+        json!({"v": 1, "seq": 3, "type": "VfmBurstRx", "t": 0, "t_end": 0, "kind": "Data", "ncw": 1, "cw_ok": 1,
                "snr_db": null, "peak_dbfs": 0.0}),
-        json!({"v": 1, "type": "VfmBurstTx", "t": 0, "kind": "Data", "level": 300, "ncw": 1, "bytes": 0,
+        json!({"v": 1, "seq": 3, "type": "VfmBurstTx", "t": 0, "kind": "Data", "level": 300, "ncw": 1, "bytes": 0,
                "resent_bytes": 0, "retry": 0, "air_s": 0.0, "repeat": false}),
     ] {
         assert!(!vfm.is_valid(&bad), "{bad}");
@@ -147,17 +181,20 @@ fn the_vfm_schema_refuses_what_is_not_one_of_its_messages() {
 }
 
 #[test]
-fn the_status_answer_fits_the_shared_schema_with_vfm_events_kept_apart() {
-    let sent = StatusSnapshot::new(Status { mode: mode_name("narrow"), ..Status::default() }, every_event());
+fn the_status_answer_fits_its_schema_with_vfm_events_kept_apart() {
+    let sent = StatusSnapshot::new(Status { mode: mode_name("narrow"), ..Status::default() }, numbered(every_event()));
     let json = serde_json::to_value(&sent).unwrap();
-    assert!(validator(SHARED_STATUS).is_valid(&json), "{json}");
+    assert!(validator(CORE_STATUS).is_valid(&json), "{json}");
     let back: StatusSnapshot = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(back, sent);
 
-    // A Vfm event in `recent` would make a client of the shared messages refuse the whole answer.
-    let mut mixed = json;
+    // `recent` holds gaps and warnings only, each with its number.
+    let mut mixed = json.clone();
     mixed["recent"].as_array_mut().unwrap().push(wire(vfm_events().remove(0)));
-    assert!(!validator(SHARED_STATUS).is_valid(&mixed));
+    assert!(!validator(CORE_STATUS).is_valid(&mixed));
+    let mut bare = json;
+    bare["recent"][0].as_object_mut().unwrap().remove("seq");
+    assert!(!validator(CORE_STATUS).is_valid(&bare));
 }
 
 #[test]
@@ -170,15 +207,19 @@ fn floats_that_are_not_finite_go_out_as_0() {
     let status = Status { cpu: f32::INFINITY, tap_cpu: f32::NAN, ..Status::default() };
     let json = wire(ApiEvent::Status(status));
     assert_eq!(json["cpu"], 0.0);
-    assert!(validator(SHARED_ENVELOPE).is_valid(&json), "{json}");
+    assert!(validator(CORE_ENVELOPE).is_valid(&json), "{json}");
 }
 
 #[test]
-fn hello_names_the_server_and_the_mode_and_describes_the_rows() {
+fn hello_names_the_server_the_mode_and_the_clock_rate_and_describes_the_rows() {
     let json = wire(ApiEvent::Hello(hello("wide")));
     assert_eq!(json["type"], "Hello");
     assert_eq!(json["server"], format!("vardefm {}", env!("CARGO_PKG_VERSION")));
     assert_eq!(json["mode"], "vardefm-wide");
+    assert_eq!(json["rate_hz"], 48_000);
+    let mut bare = json.clone();
+    bare.as_object_mut().unwrap().remove("rate_hz");
+    assert!(!validator(CORE_ENVELOPE).is_valid(&bare), "a Hello must give its clock rate");
     assert_eq!(
         json["waterfall"],
         json!({"stream": 1, "format": 1, "bins": 641, "bin_hz": 11.71875, "db_floor": -127.5, "db_step": 0.5,
@@ -205,12 +246,12 @@ fn stream_header_splits_a_frame_and_refuses_a_short_one() {
     assert_eq!(StreamHeader::decode(&frame[..7]), None);
 }
 
-/// Shared and Vfm messages interleaved, as the server sees them.
+/// Core and Vfm messages interleaved, as the server sees them.
 fn every_event() -> Vec<ApiEvent> {
-    let (shared, vfm) = (shared_events(), vfm_events());
+    let (core, vfm) = (core_events(), vfm_events());
     let mut all = Vec::new();
-    for i in 0..shared.len().max(vfm.len()) {
-        all.extend(shared.get(i).cloned());
+    for i in 0..core.len().max(vfm.len()) {
+        all.extend(core.get(i).cloned());
         all.extend(vfm.get(i).cloned());
     }
     all
@@ -218,12 +259,19 @@ fn every_event() -> Vec<ApiEvent> {
 
 #[test]
 fn the_status_answer_sorts_events_into_their_lists_in_order() {
-    let snapshot = StatusSnapshot::new(Status::default(), every_event());
+    let snapshot = StatusSnapshot::new(Status::default(), numbered(every_event()));
     assert_eq!(snapshot.v, API_VERSION);
-    let shared_past: Vec<_> =
-        shared_events().into_iter().filter(|e| !matches!(e, ApiEvent::Hello(_) | ApiEvent::Status(_))).collect();
-    assert_eq!(snapshot.recent, shared_past);
-    assert_eq!(snapshot.vfm_recent, vfm_events());
+    let core_past: Vec<_> =
+        core_events().into_iter().filter(|e| !matches!(e, ApiEvent::Hello(_) | ApiEvent::Status(_))).collect();
+    let events = |list: &[Numbered]| list.iter().map(|n| n.event.clone()).collect::<Vec<_>>();
+    assert_eq!(events(&snapshot.recent), core_past);
+    assert_eq!(events(&snapshot.vfm_recent), vfm_events());
+    // Merged by number, the two lists are in the order the events were published.
+    let mut merged: Vec<_> = snapshot.recent.iter().chain(&snapshot.vfm_recent).cloned().collect();
+    merged.sort_by_key(|n| n.seq);
+    let published: Vec<_> =
+        every_event().into_iter().filter(|e| !matches!(e, ApiEvent::Hello(_) | ApiEvent::Status(_))).collect();
+    assert_eq!(events(&merged), published);
 }
 
 #[test]
@@ -261,10 +309,16 @@ fn walk(value: &Value, node: &Value, root: &Value, path: &str, out: &mut Vec<Str
         Some(target) if node.get("properties").is_none() => &root["$defs"][target.strip_prefix("#/$defs/").unwrap()],
         _ => node,
     };
+    // A node with properties of its own and a `$ref` takes its branches from the target.
+    let target = node.get("$ref").and_then(Value::as_str).map(|t| &root["$defs"][t.strip_prefix("#/$defs/").unwrap()]);
     match value {
         Value::Object(map) => {
             let mut props = properties(node, root);
-            let branches = node.get("oneOf").or(node.get("anyOf")).and_then(Value::as_array);
+            let branches = [Some(node), target]
+                .into_iter()
+                .flatten()
+                .find_map(|n| n.get("oneOf").or(n.get("anyOf")))
+                .and_then(Value::as_array);
             // Of the branches, the one that names the most of the keys is the one the value is.
             if let Some(best) = branches.and_then(|b| {
                 b.iter().map(|b| properties(b, root)).max_by_key(|p| map.keys().filter(|k| p.contains_key(*k)).count())
@@ -287,29 +341,74 @@ fn walk(value: &Value, node: &Value, root: &Value, path: &str, out: &mut Vec<Str
     }
 }
 
+/// The schema of one of the Vfm schema's definitions, such as `VfmConstellationFormat`.
+fn vfm_def(name: &str) -> String {
+    let mut root: Value = serde_json::from_str(VFM_EVENTS).unwrap();
+    let root = root.as_object_mut().unwrap();
+    root.remove("oneOf");
+    root.insert("$ref".to_owned(), json!(format!("#/$defs/{name}")));
+    serde_json::to_string(&root).unwrap()
+}
+
+/// `Hello` without vardeFM's own key, and that key.
+fn split_hello(mut json: Value) -> (Value, Value) {
+    let own = json.as_object_mut().unwrap().remove("vfm_constellation").expect("vfm_constellation");
+    (json, own)
+}
+
+#[test]
+fn hello_carries_the_constellation_format_the_vfm_schema_describes() {
+    let format = vfm_def("VfmConstellationFormat");
+    for mode in ["narrow", "wide"] {
+        let (core, own) = split_hello(wire(ApiEvent::Hello(hello(mode))));
+        assert_eq!(own, json!({"stream": 2, "format": 2, "scale": 48, "max_points": 2048}));
+        assert!(validator(&format).is_valid(&own), "{own}");
+        assert_eq!(unknown_keys(&own, &format), Vec::<String>::new());
+        assert!(validator(CORE_ENVELOPE).is_valid(&core));
+    }
+    assert!(!validator(&format).is_valid(&json!({"stream": 2, "format": 2, "scale": 48})));
+    // A Hello without the key, from a server without constellations, still reads.
+    let old = json!({"v": 1, "type": "Hello", "server": "vardefm 0.3.0", "mode": "vardefm-narrow", "rate_hz": 48000,
+                     "waterfall": wire(ApiEvent::Hello(hello("narrow")))["waterfall"]});
+    let back: Envelope = serde_json::from_value(old).unwrap();
+    assert!(matches!(back.event, ApiEvent::Hello(Hello { vfm_constellation: None, .. })));
+}
+
 #[test]
 fn every_key_sent_is_one_the_schemas_name() {
-    for event in shared_events() {
-        let json = wire(event);
-        assert_eq!(unknown_keys(&json, SHARED_ENVELOPE), Vec::<String>::new(), "{json}");
+    for event in core_events() {
+        let json = match event {
+            // vardeFM's own key is checked against the Vfm schema above.
+            ApiEvent::Hello(_) => split_hello(wire(event)).0,
+            _ => wire(event),
+        };
+        assert_eq!(unknown_keys(&json, CORE_ENVELOPE), Vec::<String>::new(), "{json}");
     }
     for event in vfm_events() {
         let json = wire(event);
         assert_eq!(unknown_keys(&json, VFM_EVENTS), Vec::<String>::new(), "{json}");
     }
-    let snapshot = serde_json::to_value(StatusSnapshot::new(shared_status_with_link(), shared_events())).unwrap();
-    assert_eq!(unknown_keys(&snapshot, SHARED_STATUS), Vec::<String>::new(), "{snapshot}");
+    let mut snapshot =
+        serde_json::to_value(StatusSnapshot::new(core_status_with_link(), numbered(every_event()))).unwrap();
+    // The status schema leaves the Vfm events to their own schema: check them there.
+    let vfm_recent = snapshot.as_object_mut().unwrap().insert("vfm_recent".to_owned(), json!([])).unwrap();
+    assert_eq!(unknown_keys(&snapshot, CORE_STATUS), Vec::<String>::new(), "{snapshot}");
+    for mut event in vfm_recent.as_array().unwrap().iter().cloned() {
+        event["v"] = json!(1);
+        assert!(validator(VFM_EVENTS).is_valid(&event), "{event}");
+        assert_eq!(unknown_keys(&event, VFM_EVENTS), Vec::<String>::new(), "{event}");
+    }
 
     // The check sees a misspelt key, here and nested.
-    let mut bad = wire(ApiEvent::Status(shared_status_with_link()));
+    let mut bad = wire(ApiEvent::Status(core_status_with_link()));
     bad["capture_prio"] = json!("unknown");
     bad["link"]["peer_call"] = json!("LA2BBB-1");
-    assert_eq!(unknown_keys(&bad, SHARED_ENVELOPE), ["/capture_prio", "/link/peer_call"]);
-    assert!(validator(SHARED_ENVELOPE).is_valid(&bad), "validation alone lets it through");
+    assert_eq!(unknown_keys(&bad, CORE_ENVELOPE), ["/capture_prio", "/link/peer_call"]);
+    assert!(validator(CORE_ENVELOPE).is_valid(&bad), "validation alone lets it through");
 }
 
-fn shared_status_with_link() -> Status {
-    shared_events()
+fn core_status_with_link() -> Status {
+    core_events()
         .into_iter()
         .find_map(|e| match e {
             ApiEvent::Status(s) if s.link.is_some() => Some(s),

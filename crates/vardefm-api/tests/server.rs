@@ -45,14 +45,18 @@ fn connect(addr: SocketAddr) -> WebSocket<TcpStream> {
     tungstenite::client(format!("ws://{addr}/v1/stream"), tcp).unwrap().0
 }
 
-fn next_event(ws: &mut WebSocket<TcpStream>) -> ApiEvent {
+fn next_envelope(ws: &mut WebSocket<TcpStream>) -> Envelope {
     loop {
         if let Message::Text(text) = ws.read().unwrap() {
             let envelope: Envelope = serde_json::from_str(text.as_str()).unwrap();
             assert_eq!(envelope.v, 1);
-            return envelope.event;
+            return envelope;
         }
     }
+}
+
+fn next_event(ws: &mut WebSocket<TcpStream>) -> ApiEvent {
+    next_envelope(ws).event
 }
 
 /// A stream past its `Hello` and first `Status`.
@@ -116,11 +120,31 @@ fn status_answers_with_the_latest_counters_and_recent_events() {
     let snapshot: StatusSnapshot = serde_json::from_value(json).unwrap();
     assert_eq!(snapshot.v, 1);
     assert_eq!(snapshot.status.gaps, 3);
-    // Only the last 64 of each kind are kept, oldest first.
-    assert_eq!(snapshot.recent.len(), RECENT);
-    assert_eq!((snapshot.recent[0].clone(), snapshot.recent[63].clone()), (gap(6), gap(69)));
-    assert_eq!(snapshot.vfm_recent.len(), RECENT);
-    assert_eq!((snapshot.vfm_recent[0].clone(), snapshot.vfm_recent[63].clone()), (busy(6), busy(69)));
+    // Only the last 64 of each kind are kept, oldest first, numbered in the order published.
+    let (recent, vfm) = (&snapshot.recent, &snapshot.vfm_recent);
+    assert_eq!((recent.len(), vfm.len()), (RECENT, RECENT));
+    assert_eq!((recent[0].event.clone(), recent[63].event.clone()), (gap(6), gap(69)));
+    assert_eq!((vfm[0].event.clone(), vfm[63].event.clone()), (busy(6), busy(69)));
+    assert_eq!((recent[0].seq, vfm[0].seq, recent[63].seq, vfm[63].seq), (13, 14, 139, 140));
+}
+
+#[test]
+fn a_query_string_is_ignored_on_both_routes() {
+    let s = server();
+    s.publish_event(gap(1));
+    let (line, body) = get(s.local_addr(), "/v1/status?backlog=10&x", "");
+    assert!(line.contains("200"), "{line}");
+    let snapshot: StatusSnapshot = serde_json::from_str(&body).unwrap();
+    assert_eq!(snapshot.recent[0].event, gap(1));
+
+    let tcp = TcpStream::connect(s.local_addr()).unwrap();
+    tcp.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut ws = tungstenite::client(format!("ws://{}/v1/stream?from=1&format=x", s.local_addr()), tcp).unwrap().0;
+    assert!(matches!(next_event(&mut ws), ApiEvent::Hello(_)));
+    assert!(matches!(next_event(&mut ws), ApiEvent::Status(_)));
+    s.publish_event(gap(2));
+    let envelope = next_envelope(&mut ws);
+    assert_eq!((envelope.seq, envelope.event), (Some(2), gap(2)), "the stream starts at the live edge");
 }
 
 #[test]
@@ -207,9 +231,11 @@ fn a_stream_opens_with_hello_and_status_then_carries_events_status_and_rows() {
     assert_eq!(status.mode, "vardefm-narrow");
 
     s.publish_event(gap(99));
-    assert_eq!(next_event(&mut ws), gap(99));
+    let first = next_envelope(&mut ws);
+    assert_eq!((first.seq, first.event), (Some(1), gap(99)));
     s.publish_event(busy(100));
-    assert_eq!(next_event(&mut ws), busy(100));
+    let second = next_envelope(&mut ws);
+    assert_eq!((second.seq, second.event), (Some(2), busy(100)));
     s.publish_status(Status { gaps: 8, ..Status::default() });
     assert!(matches!(next_event(&mut ws), ApiEvent::Status(st) if st.gaps == 8));
 
@@ -223,6 +249,17 @@ fn a_stream_opens_with_hello_and_status_then_carries_events_status_and_rows() {
     let (header, payload) = StreamHeader::decode(&frame).unwrap();
     assert_eq!(header, StreamHeader { stream: STREAM_WATERFALL, format: FORMAT_WATERFALL_U8, seq: 5, t_low: 7 });
     assert_eq!(payload, [1, 2, 3]);
+
+    // Other frames share the rows' queue, in order.
+    let other = StreamHeader::vfm_constellation(1, WireTime(9)).encode();
+    s.publish_frame([&other[..], &[4, 5]].concat());
+    s.publish_row(&WaterfallRow { seq: 6, t: 10, bins: vec![6] });
+    let next = |ws: &mut WebSocket<TcpStream>| match ws.read().unwrap() {
+        Message::Binary(frame) => frame,
+        m => panic!("{m:?}"),
+    };
+    assert_eq!(next(&mut ws)[..], [&other[..], &[4, 5]].concat()[..]);
+    assert_eq!(StreamHeader::decode(&next(&mut ws)).unwrap().0.seq, 6);
 }
 
 #[test]
@@ -346,7 +383,7 @@ fn a_fast_client_loses_no_rows_while_a_slow_one_does() {
 }
 
 #[test]
-fn a_client_that_falls_behind_on_events_is_told_how_many_it_lost() {
+fn a_client_that_falls_behind_on_events_sees_how_many_it_lost_from_their_numbers() {
     let s = server();
     let mut ws = opened(s.local_addr());
     // Big events, so that the socket fills and the outbox with it while nothing is read: 64 MiB,
@@ -356,26 +393,48 @@ fn a_client_that_falls_behind_on_events_is_told_how_many_it_lost() {
     for t in 0..sent {
         s.publish_event(ApiEvent::Warning { code: format!("{t}"), text: text.clone() });
     }
-    let mut next = 0u64;
-    let mut warnings = 0;
-    while next < sent {
-        match next_event(&mut ws) {
-            ApiEvent::Warning { code, text } if code == "events_lagged" => {
-                let lost: u64 =
-                    text.strip_prefix("this client lost ").unwrap().strip_suffix(" events").unwrap().parse().unwrap();
-                assert!(lost > 0);
-                next += lost;
-                warnings += 1;
-            }
+    // The last events may be lost too; the status after them gives the last number.
+    s.publish_status(Status::default());
+    // Event `t` is number t + 1.
+    let (mut last, mut lost) = (0u64, 0u64);
+    loop {
+        let envelope = next_envelope(&mut ws);
+        match envelope.event {
             ApiEvent::Warning { code, .. } => {
-                assert_eq!(code, next.to_string(), "events out of order");
-                next += 1;
+                let seq = envelope.seq.expect("every event is numbered");
+                assert_eq!(code, (seq - 1).to_string(), "an event and its number belong together");
+                assert!(seq > last, "events out of order");
+                lost += seq - last - 1;
+                last = seq;
             }
+            ApiEvent::Status(status) if status.last_seq == sent => {
+                lost += sent - last;
+                break;
+            }
+            ApiEvent::Status(_) => {}
             other => panic!("unexpected {other:?}"),
         }
     }
-    assert_eq!(next, sent, "every event arrived or was counted lost");
-    assert!(warnings > 0, "nothing was lost");
+    assert!(lost > 0, "nothing was lost");
+}
+
+#[test]
+fn the_first_status_counts_the_events_before_the_client_joined() {
+    let s = server();
+    for t in 0..5 {
+        s.publish_event(gap(t));
+    }
+    s.publish_status(Status::default());
+    s.publish_event(gap(5));
+    let mut ws = connect(s.local_addr());
+    assert!(matches!(next_event(&mut ws), ApiEvent::Hello(_)));
+    let ApiEvent::Status(first) = next_event(&mut ws) else { panic!("no status second") };
+    assert_eq!(first.last_seq, 6, "events before the join are not lost to this client");
+    s.publish_event(gap(6));
+    assert_eq!(next_envelope(&mut ws).seq, Some(7));
+    let (_, body) = get(s.local_addr(), "/v1/status", "");
+    let snapshot: StatusSnapshot = serde_json::from_str(&body).unwrap();
+    assert_eq!(snapshot.status.last_seq, 7);
 }
 
 #[test]

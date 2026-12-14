@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "VfmEnvelope",
-  "description": "vardeFM's own messages on the monitor API (wire version 1): the same envelope as the shared messages, with a `type` that starts with `Vfm`. The shared messages are described by `envelope.schema.json`. Times are samples at 48 kHz on the receive clock.",
+  "description": "The burst and busy messages of the monitor API (wire version 1): the same envelope as the core messages in `envelope.schema.json`, with a `type` that starts with `Vfm`. Times are samples on the receive clock, `Hello.rate_hz` a second.",
   "oneOf": [
     { "$ref": "#/$defs/VfmBurstRx" },
     { "$ref": "#/$defs/VfmBurstTx" },
@@ -14,18 +14,25 @@
       "minimum": 0,
       "maximum": 65535
     },
+    "seq": {
+      "description": "Event number: events published since the server started, counted from 1. A gap means events were lost.",
+      "type": "integer",
+      "minimum": 1
+    },
     "WireTime": {
-      "description": "A time on the 48 kHz receive clock, in samples since the radio started.",
+      "description": "A time on the receive clock, in samples since the radio started; `Hello.rate_hz` samples a second.",
       "type": "integer",
       "minimum": 0
     },
     "u8": { "type": "integer", "minimum": 0, "maximum": 255 },
+    "u16": { "type": "integer", "minimum": 0, "maximum": 65535 },
     "u32": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
     "VfmBurstRx": {
       "description": "A burst received.",
       "type": "object",
       "properties": {
         "v": { "$ref": "#/$defs/v" },
+        "seq": { "$ref": "#/$defs/seq" },
         "type": { "const": "VfmBurstRx" },
         "t": { "description": "First sample after the sender's leader: the start of the sync symbols.", "$ref": "#/$defs/WireTime" },
         "t_end": { "description": "Just past the burst's last symbol.", "$ref": "#/$defs/WireTime" },
@@ -36,13 +43,14 @@
         "snr_db": { "description": "The receiver's in-band SNR per symbol (Es/N0), in dB.", "type": "number" },
         "peak_dbfs": { "description": "Peak audio level over the burst, in dBFS.", "type": "number" }
       },
-      "required": ["v", "type", "t", "t_end", "kind", "ncw", "cw_ok", "snr_db", "peak_dbfs"]
+      "required": ["v", "seq", "type", "t", "t_end", "kind", "ncw", "cw_ok", "snr_db", "peak_dbfs"]
     },
     "VfmBurstTx": {
       "description": "A burst keyed up.",
       "type": "object",
       "properties": {
         "v": { "$ref": "#/$defs/v" },
+        "seq": { "$ref": "#/$defs/seq" },
         "type": { "const": "VfmBurstTx" },
         "t": { "description": "Key-up time.", "$ref": "#/$defs/WireTime" },
         "kind": { "description": "Header kind, such as `Data` or `ConnectReq`.", "type": "string" },
@@ -54,18 +62,30 @@
         "air_s": { "description": "Airtime, in seconds.", "type": "number" },
         "repeat": { "description": "A digipeater repeat of another station's burst.", "type": "boolean" }
       },
-      "required": ["v", "type", "t", "kind", "ncw", "bytes", "resent_bytes", "retry", "air_s", "repeat"]
+      "required": ["v", "seq", "type", "t", "kind", "ncw", "bytes", "resent_bytes", "retry", "air_s", "repeat"]
     },
     "VfmBusy": {
       "description": "The channel turned busy or free.",
       "type": "object",
       "properties": {
         "v": { "$ref": "#/$defs/v" },
+        "seq": { "$ref": "#/$defs/seq" },
         "type": { "const": "VfmBusy" },
         "t": { "description": "When the receiver noticed.", "$ref": "#/$defs/WireTime" },
         "busy": { "description": "Busy now.", "type": "boolean" }
       },
-      "required": ["v", "type", "t", "busy"]
+      "required": ["v", "seq", "type", "t", "busy"]
+    },
+    "VfmConstellationFormat": {
+      "description": "Not a message: the `vfm_constellation` key of `Hello`, describing its constellation frames. Each is a binary frame with the 8-byte header of every binary frame (stream `stream`, format `format`, `t_low` the burst's `t` as in its `VfmBurstRx`), then 16 bytes: level, codewords, scale, bits per symbol, points (u16 LE), data carriers, 0, and the `seq` of the burst's `VfmBurstRx` (u64 LE); then per point the in-phase and quadrature values (i8, 1.0 = `scale`) and the carrier index (u8). A client skips binary frames whose stream id it does not know.",
+      "type": "object",
+      "properties": {
+        "stream": { "description": "Stream id the frames carry.", "$ref": "#/$defs/u8" },
+        "format": { "description": "Payload format the frames carry: 2 for the layout described here.", "$ref": "#/$defs/u8" },
+        "scale": { "description": "The value of 1.0 in a point.", "$ref": "#/$defs/u8" },
+        "max_points": { "description": "Most points in a frame.", "$ref": "#/$defs/u16" }
+      },
+      "required": ["stream", "format", "scale", "max_points"]
     }
   }
 }
