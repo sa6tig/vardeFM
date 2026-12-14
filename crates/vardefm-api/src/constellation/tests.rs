@@ -23,11 +23,15 @@ fn a_short_burst_goes_out_whole() {
         carriers: &carriers,
         symbols: &syms,
     };
-    let frame = c.encode(0x1_0007);
+    let mut frame = c.encode(0x1_0007);
     assert_eq!(frame.len(), StreamHeader::LEN + PAYLOAD_HEADER_LEN + 3 * 12 * 40);
+    assert_eq!(decode(&frame).1.burst, 0, "not known when encoded");
+    set_burst(&mut frame, 0x0102_0304_0506_0708);
     let (header, f) = decode(&frame);
-    assert_eq!(header, StreamHeader { stream: 2, format: 1, seq: 7, t_low: 0x10 });
+    assert_eq!(header, StreamHeader { stream: 2, format: 2, seq: 7, t_low: 0x10 });
     assert_eq!((f.level, f.ncw, f.scale, f.bits_per_symbol, f.data_carriers), (3, 2, 48, 4, 40));
+    assert_eq!(f.burst, 0x0102_0304_0506_0708);
+    assert_eq!(&frame[16..24], &[8, 7, 6, 5, 4, 3, 2, 1], "little-endian");
     assert_eq!(f.points.len(), 480);
     // Symbol 5, carrier 7: 5/48 - 0.07j.
     assert_eq!(f.points[5 * 40 + 7], Point { i: 5, q: -3, carrier: carriers[7] as u8 });
@@ -109,7 +113,10 @@ fn a_frame_that_does_not_add_up_is_refused() {
     let payload = &frame[StreamHeader::LEN..];
     assert!(ConstellationFrame::decode(payload).is_some());
     assert!(ConstellationFrame::decode(&payload[..payload.len() - 1]).is_none());
-    assert!(ConstellationFrame::decode(&payload[..7]).is_none());
+    assert!(ConstellationFrame::decode(&payload[..15]).is_none());
+    let mut short = frame[..StreamHeader::LEN + 15].to_vec();
+    set_burst(&mut short, 9);
+    assert_eq!(short, frame[..StreamHeader::LEN + 15], "too short to hold a burst number");
     let mut extra = payload.to_vec();
     extra.extend([0, 0, 0]);
     assert!(ConstellationFrame::decode(&extra).is_none());

@@ -78,9 +78,12 @@ equalized payload symbols, so a client can draw the burst's constellation. `Hell
 the frames in `vfm_constellation` (stream, format, scale, most points per frame).
 
 The frame starts with the same 8-byte header as a waterfall row; its `t_low` is the burst's `t`,
-as in its `VfmBurstRx`. Then come 8 bytes: speed level, codewords, scale (the value of 1.0,
+as in its `VfmBurstRx`. Then come 16 bytes: speed level, codewords, scale (the value of 1.0,
 48), bits per symbol (1 BPSK, 2 QPSK, 4 16QAM, 6 64QAM), point count (`u16` little-endian),
-data carriers per OFDM symbol, and 0. Then 3 bytes per point: in-phase and quadrature as `i8`
+data carriers per OFDM symbol, 0, and the `seq` of the burst's `VfmBurstRx` (`u64`
+little-endian). Match a frame to its burst by that `seq`: two bursts can share a `t_low`. The
+frame follows its burst's event, but on a separate queue, so it may arrive before the event or
+after events that came later. This layout is format 2. Then 3 bytes per point: in-phase and quadrature as `i8`
 (divide by the scale; a constellation has unit mean energy, so 64QAM's outer points sit at
 1.08) and the carrier, counted from the lowest of the mode's carriers, pilots included.
 

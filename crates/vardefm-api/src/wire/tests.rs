@@ -361,12 +361,12 @@ fn hello_carries_the_constellation_format_the_vfm_schema_describes() {
     let format = vfm_def("VfmConstellationFormat");
     for mode in ["narrow", "wide"] {
         let (core, own) = split_hello(wire(ApiEvent::Hello(hello(mode))));
-        assert_eq!(own, json!({"stream": 2, "format": 1, "scale": 48, "max_points": 2048}));
+        assert_eq!(own, json!({"stream": 2, "format": 2, "scale": 48, "max_points": 2048}));
         assert!(validator(&format).is_valid(&own), "{own}");
         assert_eq!(unknown_keys(&own, &format), Vec::<String>::new());
         assert!(validator(CORE_ENVELOPE).is_valid(&core));
     }
-    assert!(!validator(&format).is_valid(&json!({"stream": 2, "format": 1, "scale": 48})));
+    assert!(!validator(&format).is_valid(&json!({"stream": 2, "format": 2, "scale": 48})));
     // A Hello without the key, from a server without constellations, still reads.
     let old = json!({"v": 1, "type": "Hello", "server": "vardefm 0.3.0", "mode": "vardefm-narrow", "rate_hz": 48000,
                      "waterfall": wire(ApiEvent::Hello(hello("narrow")))["waterfall"]});

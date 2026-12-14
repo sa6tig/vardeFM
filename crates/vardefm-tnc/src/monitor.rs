@@ -8,6 +8,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+use vardefm_api::constellation::set_burst;
 use vardefm_api::waterfall::{bins_for_mode, Waterfall};
 use vardefm_api::wire::{mode_name, ApiEvent, Hello, LinkState, LinkStatus, Status, WireTime};
 use vardefm_api::{ApiServer, LoopbackAddr};
@@ -80,20 +81,30 @@ impl Monitor {
         self.window.longest = self.window.longest.max(took);
     }
 
-    /// Publishes the engine's events.
-    pub fn publish(&mut self, events: impl IntoIterator<Item = ApiEvent>) {
-        for e in events {
+    /// Publishes the engine's events and its constellation frames, each frame after its burst's
+    /// event and carrying that event's number. A frame comes with the index of its event in
+    /// `events`, as in [`crate::radio::RadioEngine::constellations`].
+    pub fn publish(
+        &mut self,
+        events: impl IntoIterator<Item = ApiEvent>,
+        frames: impl IntoIterator<Item = (usize, Vec<u8>)>,
+    ) {
+        let mut frames = frames.into_iter().peekable();
+        for (i, e) in events.into_iter().enumerate() {
             if matches!(e, ApiEvent::Gap { .. }) {
                 self.gaps += 1;
             }
-            self.server.publish_event(e);
+            let seq = self.server.publish_event(e);
+            while let Some((_, mut frame)) = frames.next_if(|(at, _)| *at == i) {
+                if let Some(seq) = seq {
+                    set_burst(&mut frame, seq);
+                }
+                self.server.publish_frame(frame);
+            }
         }
-    }
-
-    /// Publishes binary frames, such as the engine's constellations.
-    pub fn publish_frames(&mut self, frames: impl IntoIterator<Item = Vec<u8>>) {
-        for f in frames {
-            self.server.publish_frame(f);
+        // A frame whose event is missing still shows, with its burst unnamed.
+        for (_, frame) in frames {
+            self.server.publish_frame(frame);
         }
     }
 

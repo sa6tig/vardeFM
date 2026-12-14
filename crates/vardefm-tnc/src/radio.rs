@@ -175,10 +175,12 @@ pub struct RadioEngine<S: AudioSink> {
     /// What happened, for the monitor API, drained by the caller. Times are on the receive
     /// clock ([`rx_samples`](Self::rx_samples)).
     pub events: Vec<ApiEvent>,
-    /// Constellation frames of received bursts, for the monitor API, drained by the caller.
-    /// Made only while the station keeps symbols ([`Station::keep_symbols`]); each has the `t` of
-    /// its burst's `VfmBurstRx`.
-    pub constellations: Vec<Vec<u8>>,
+    /// Constellation frames of received bursts, for the monitor API, drained by the caller
+    /// with `events`. Made only while the station keeps symbols ([`Station::keep_symbols`]).
+    /// Each comes with the index in `events` of its burst's `VfmBurstRx`, whose `t` it has; the
+    /// caller writes in that event's number once it has one
+    /// ([`set_burst`](vardefm_api::constellation::set_burst)).
+    pub constellations: Vec<(usize, Vec<u8>)>,
     constellation_seq: u64,
     meter: LevelMeter,
     /// When the last level warning went out.
@@ -359,7 +361,8 @@ impl<S: AudioSink> RadioEngine<S> {
                         }
                         .encode(self.constellation_seq);
                         self.constellation_seq += 1;
-                        self.constellations.push(frame);
+                        // The burst's event goes in next.
+                        self.constellations.push((self.events.len(), frame));
                     }
                     self.events.push(ApiEvent::VfmBurstRx(VfmBurstRx {
                         t,
@@ -498,8 +501,7 @@ pub fn run(cfg: RadioConfig, stop: Arc<AtomicBool>) -> io::Result<()> {
         match &mut monitor {
             Some(m) => {
                 m.modem_step(started.elapsed());
-                m.publish(engine.events.drain(..));
-                m.publish_frames(engine.constellations.drain(..));
+                m.publish(engine.events.drain(..), engine.constellations.drain(..));
                 if m.status_due() {
                     m.publish_status(
                         engine.rx_samples(),
