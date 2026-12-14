@@ -67,6 +67,8 @@ pub enum Entry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LogLine {
     pub session: u32,
+    /// The event's number, if it had one.
+    pub seq: Option<u64>,
     pub entry: Entry,
 }
 
@@ -76,7 +78,8 @@ pub struct Shown {
     /// The burst's start, as in its `VfmBurstRx`.
     pub t: u64,
     pub frame: ConstellationFrame,
-    /// The burst it belongs to, if its `VfmBurstRx` came first, as the server sends them.
+    /// The burst it belongs to, found by the number the frame carries. Frames and events travel
+    /// in separate queues, so the burst may come after its frame.
     pub burst: Option<VfmBurstRx>,
 }
 
@@ -221,7 +224,7 @@ impl Model {
                     if let Some(seq) = envelope.seq {
                         self.count_to(seq, true);
                     }
-                    self.event(envelope.event);
+                    self.event(envelope.seq, envelope.event);
                 }
                 Err(_) => self.unknown += 1,
             },
@@ -233,18 +236,18 @@ impl Model {
         self.latest_t = self.latest_t.max(t);
     }
 
-    fn push_log(&mut self, entry: Entry) {
-        self.log.push_back(LogLine { session: self.session, entry });
+    fn push_log(&mut self, seq: Option<u64>, entry: Entry) {
+        self.log.push_back(LogLine { session: self.session, seq, entry });
         while self.log.len() > MAX_LOG {
             self.log.pop_front();
         }
     }
 
-    fn event(&mut self, event: ApiEvent) {
+    fn event(&mut self, seq: Option<u64>, event: ApiEvent) {
         match event {
             ApiEvent::Hello(hello) => {
                 if self.session > 0 {
-                    self.push_log(Entry::Restart { mode: hello.mode.clone() });
+                    self.push_log(None, Entry::Restart { mode: hello.mode.clone() });
                 }
                 self.session += 1;
                 self.rows.clear();
@@ -267,7 +270,7 @@ impl Model {
             }
             ApiEvent::Gap { t } => {
                 self.see(t.0);
-                self.push_log(Entry::Gap(t.0));
+                self.push_log(seq, Entry::Gap(t.0));
             }
             ApiEvent::Warning { code, text } => {
                 self.warnings.push_back((self.latest_t, code, text));
@@ -277,11 +280,16 @@ impl Model {
             }
             ApiEvent::VfmBurstRx(rx) => {
                 self.see(rx.t_end.0.max(rx.t.0));
-                self.push_log(Entry::Rx(rx));
+                if let Some(shown) = self.constellation.as_mut() {
+                    if shown.burst.is_none() && seq.is_some_and(|s| s == shown.frame.burst) {
+                        shown.burst = Some(rx.clone());
+                    }
+                }
+                self.push_log(seq, Entry::Rx(rx));
             }
             ApiEvent::VfmBurstTx(tx) => {
                 self.see(tx.t.0);
-                self.push_log(Entry::Tx(tx));
+                self.push_log(seq, Entry::Tx(tx));
             }
             ApiEvent::VfmBusy { t, busy } => {
                 self.see(t.0);
@@ -330,7 +338,9 @@ impl Model {
             match known.then(|| ConstellationFrame::decode(payload)).flatten() {
                 Some(frame) => {
                     let burst = self.log.iter().rev().find_map(|line| match &line.entry {
-                        Entry::Rx(rx) if line.session == self.session && rx.t.0 == t => Some(rx.clone()),
+                        Entry::Rx(rx) if line.session == self.session && line.seq == Some(frame.burst) => {
+                            Some(rx.clone())
+                        }
                         _ => None,
                     });
                     self.constellation = Some(Shown { t, frame, burst });

@@ -8,7 +8,7 @@ use num_complex::Complex32;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::Terminal;
-use vardefm_api::constellation::Constellation;
+use vardefm_api::constellation::{set_burst, Constellation};
 use vardefm_api::waterfall::{Waterfall, WaterfallRow};
 use vardefm_api::wire::{ApiEvent, Envelope, Hello, Status, StreamHeader, VfmBurstRx, VfmBurstTx, WireTime};
 use vardefm_api::{ApiServer, LoopbackAddr};
@@ -52,11 +52,15 @@ fn row(seq: u64, t: u64, value: u8) -> Message {
     Message::Binary(frame)
 }
 
-fn constellation_frame(t: u64) -> Vec<u8> {
+/// The constellation frame of the burst numbered `burst`, at `t`.
+fn constellation_frame(t: u64, burst: u64) -> Vec<u8> {
     let carriers = [3usize, 5, 7];
     let symbols = vec![vec![Complex32::new(0.7, -0.7), Complex32::new(-0.7, 0.7), Complex32::new(0.7, 0.7)]; 2];
-    Constellation { t: WireTime(t), level: 3, ncw: 2, bits_per_symbol: 2, carriers: &carriers, symbols: &symbols }
-        .encode(0)
+    let mut frame =
+        Constellation { t: WireTime(t), level: 3, ncw: 2, bits_per_symbol: 2, carriers: &carriers, symbols: &symbols }
+            .encode(0);
+    set_burst(&mut frame, burst);
+    frame
 }
 
 // ---- capture ----
@@ -207,8 +211,8 @@ fn busy_model() -> Model {
     for i in 0..30u64 {
         m.apply(&row(i, 48_000 + i * 4800, if (5..10).contains(&i) { 200 } else { 40 }));
     }
-    m.apply(&text(ApiEvent::VfmBurstRx(burst_rx(48_000 + 24_000, 2, 1))));
-    m.apply(&Message::Binary(constellation_frame(48_000 + 24_000)));
+    m.apply(&numbered(1, ApiEvent::VfmBurstRx(burst_rx(48_000 + 24_000, 2, 1))));
+    m.apply(&Message::Binary(constellation_frame(48_000 + 24_000, 1)));
     m.apply(&text(ApiEvent::VfmBurstTx(VfmBurstTx {
         t: WireTime(48_000 + 72_000),
         kind: "Ack".into(),
@@ -269,7 +273,7 @@ fn a_new_hello_starts_over_but_keeps_the_log() {
     assert!(matches!(&m.log.back().unwrap().entry, Entry::Restart { mode } if mode == "vardefm-wide"));
     assert_eq!(m.log.len(), 4);
     // The old session's burst is not matched to a new constellation at the same time.
-    m.apply(&Message::Binary(constellation_frame(72_000)));
+    m.apply(&Message::Binary(constellation_frame(72_000, 1)));
     assert_eq!(m.constellation.unwrap().burst, None);
 }
 
@@ -331,8 +335,8 @@ fn a_saved_capture_replays_what_was_watched() {
     for i in 0..5u64 {
         server.publish_row(&WaterfallRow { seq: i, t: 96_000 + i * 4800, bins: vec![i as u8 * 50; NARROW_BINS] });
     }
-    server.publish_event(ApiEvent::VfmBurstRx(burst_rx(100_000, 2, 2)));
-    server.publish_frame(constellation_frame(100_000));
+    let seq = server.publish_event(ApiEvent::VfmBurstRx(burst_rx(100_000, 2, 2))).unwrap();
+    server.publish_frame(constellation_frame(100_000, seq));
     wait_for(&rx, &mut live, |m| m.constellation.is_some() && m.rows.len() == 5);
     stop.store(true, Ordering::Relaxed);
     handle.join().unwrap();
@@ -487,7 +491,7 @@ fn frames_of_an_unknown_format_are_skipped() {
     wrong[1] = 7; // format 7, same width
     wrong.extend([0u8; NARROW_BINS]);
     m.apply(&Message::Binary(wrong));
-    let mut constel = constellation_frame(600_000);
+    let mut constel = constellation_frame(600_000, 9);
     constel[1] = 9;
     m.apply(&Message::Binary(constel));
     assert_eq!(m.unknown, 2);
@@ -551,4 +555,25 @@ fn times_are_read_at_the_rate_hello_gives() {
     terminal.draw(|f| view::draw(f, &m, &ViewOpts::default())).unwrap();
     let screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
     assert!(screen.contains("t 2.5 s"), "{screen}");
+}
+
+#[test]
+fn a_constellation_goes_with_the_burst_its_number_names() {
+    let mut m = Model::new("test".into());
+    m.apply(&text(ApiEvent::Hello(hello())));
+    // Two bursts with the same `t`, told apart only by their numbers.
+    m.apply(&numbered(1, ApiEvent::VfmBurstRx(burst_rx(48_000, 2, 1))));
+    m.apply(&numbered(2, ApiEvent::VfmBurstRx(burst_rx(48_000, 2, 2))));
+    m.apply(&Message::Binary(constellation_frame(48_000, 1)));
+    assert_eq!(m.constellation.as_ref().unwrap().burst.as_ref().map(|b| b.cw_ok), Some(1));
+    m.apply(&Message::Binary(constellation_frame(48_000, 2)));
+    assert_eq!(m.constellation.as_ref().unwrap().burst.as_ref().map(|b| b.cw_ok), Some(2));
+
+    // A frame ahead of its burst's event is named when the event comes.
+    m.apply(&Message::Binary(constellation_frame(48_000, 4)));
+    assert_eq!(m.constellation.as_ref().unwrap().burst, None);
+    m.apply(&numbered(3, ApiEvent::VfmBurstRx(burst_rx(48_000, 1, 0))));
+    assert_eq!(m.constellation.as_ref().unwrap().burst, None, "another burst at the same time");
+    m.apply(&numbered(4, ApiEvent::VfmBurstRx(burst_rx(48_000, 3, 3))));
+    assert_eq!(m.constellation.as_ref().unwrap().burst.as_ref().map(|b| b.ncw), Some(3));
 }
