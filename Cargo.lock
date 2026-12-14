@@ -1368,6 +1368,7 @@ dependencies = [
  "gpiocdev",
  "hidapi",
  "serialport",
+ "tungstenite",
 ]
 
 [[package]]
