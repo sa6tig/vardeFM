@@ -505,3 +505,50 @@ fn frames_of_an_unknown_format_are_skipped() {
     m.apply(&row(1, 4800, 1));
     assert_eq!(m.rows.len(), 1);
 }
+
+fn numbered(seq: u64, event: ApiEvent) -> Message {
+    Message::Text(serde_json::to_string(&Envelope::numbered(seq, event)).unwrap())
+}
+
+fn status_at(t: u64, last_seq: u64) -> ApiEvent {
+    ApiEvent::Status(Status { t: WireTime(t), last_seq, ..Status::default() })
+}
+
+#[test]
+fn events_missing_from_the_numbers_count_as_lost() {
+    let mut m = Model::new("test".into());
+    m.apply(&text(ApiEvent::Hello(hello())));
+    // Events before the client joined are not lost to it.
+    m.apply(&text(status_at(0, 40)));
+    m.apply(&numbered(41, ApiEvent::Gap { t: WireTime(1) }));
+    m.apply(&numbered(44, ApiEvent::Gap { t: WireTime(2) }));
+    assert_eq!(m.lost_events, 2);
+    // Lost at the end of a burst: the next status gives the last number.
+    m.apply(&text(status_at(48_000, 47)));
+    assert_eq!(m.lost_events, 5);
+    m.apply(&numbered(48, ApiEvent::Gap { t: WireTime(3) }));
+    assert_eq!(m.lost_events, 5);
+    // A new Hello, maybe from a restarted server, counts afresh from its first status.
+    m.apply(&text(ApiEvent::Hello(hello())));
+    m.apply(&text(status_at(0, 3)));
+    m.apply(&numbered(4, ApiEvent::Gap { t: WireTime(4) }));
+    assert_eq!(m.lost_events, 5);
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|f| view::draw(f, &m, &ViewOpts::default())).unwrap();
+    let screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(screen.contains("events lost 5"), "{screen}");
+}
+
+#[test]
+fn times_are_read_at_the_rate_hello_gives() {
+    let mut m = Model::new("test".into());
+    let mut h = hello();
+    h.rate_hz = 8_000;
+    m.apply(&text(ApiEvent::Hello(h)));
+    m.apply(&text(status_at(20_000, 0)));
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|f| view::draw(f, &m, &ViewOpts::default())).unwrap();
+    let screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(screen.contains("t 2.5 s"), "{screen}");
+}

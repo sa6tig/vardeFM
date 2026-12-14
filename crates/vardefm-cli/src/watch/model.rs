@@ -7,7 +7,8 @@ use std::collections::VecDeque;
 
 use vardefm_api::constellation::{ConstellationFrame, FORMAT_VFM_CONSTELLATION, STREAM_VFM_CONSTELLATION};
 use vardefm_api::wire::{
-    ApiEvent, Envelope, Hello, Status, StreamHeader, VfmBurstRx, VfmBurstTx, FORMAT_WATERFALL_U8, STREAM_WATERFALL,
+    ApiEvent, Envelope, Hello, Status, StreamHeader, VfmBurstRx, VfmBurstTx, FORMAT_WATERFALL_U8, RATE_HZ,
+    STREAM_WATERFALL,
 };
 
 use super::capture::Message;
@@ -24,8 +25,6 @@ pub const MAX_LOG: usize = 500;
 pub const MAX_WARNINGS: usize = 8;
 /// Busy changes kept.
 pub const MAX_BUSY: usize = 200;
-/// Samples per second on the modem's clock.
-pub const RATE: f64 = 48_000.0;
 
 /// A full time from the low 32 bits a binary frame carries, taking the one nearest `reference`,
 /// the latest full time the stream gave. 2^32 samples are almost 25 hours, so the nearest is
@@ -168,6 +167,11 @@ pub struct Model {
     pub unknown: u64,
     /// Why saving the capture stopped, if it did.
     pub save_error: Option<String>,
+    /// Number of the last event seen or counted lost; `None` until a status or an event sets it
+    /// after a `Hello`.
+    pub last_seq: Option<u64>,
+    /// Events the server numbered that never arrived.
+    pub lost_events: u64,
 }
 
 impl Model {
@@ -187,13 +191,38 @@ impl Model {
             latest_t: 0,
             unknown: 0,
             save_error: None,
+            last_seq: None,
+            lost_events: 0,
+        }
+    }
+
+    /// Samples per second of the times, as `Hello` gave it.
+    pub fn rate(&self) -> f64 {
+        f64::from(self.hello.as_ref().map_or(RATE_HZ, |h| h.rate_hz).max(1))
+    }
+
+    /// Notes that every event up to number `seq` has come or never will, `seq` itself included
+    /// if `arrived`.
+    fn count_to(&mut self, seq: u64, arrived: bool) {
+        match self.last_seq {
+            Some(last) if seq > last => {
+                self.lost_events += seq - last - u64::from(arrived);
+                self.last_seq = Some(seq);
+            }
+            Some(_) => {}
+            None => self.last_seq = Some(seq),
         }
     }
 
     pub fn apply(&mut self, msg: &Message) {
         match msg {
             Message::Text(text) => match serde_json::from_str::<Envelope>(text) {
-                Ok(envelope) => self.event(envelope.event),
+                Ok(envelope) => {
+                    if let Some(seq) = envelope.seq {
+                        self.count_to(seq, true);
+                    }
+                    self.event(envelope.event);
+                }
                 Err(_) => self.unknown += 1,
             },
             Message::Binary(frame) => self.frame(frame),
@@ -225,9 +254,15 @@ impl Model {
                 self.latest_t = 0;
                 self.status = None;
                 self.hello = Some(hello);
+                // A new connection, maybe to a restarted server: its first status counts from
+                // the events before it joined. A replay does not record reconnections, so this
+                // restarts the count on every `Hello`.
+                self.last_seq = None;
             }
             ApiEvent::Status(status) => {
                 self.see(status.t.0);
+                // Every event up to `last_seq` that will come has come: a number not seen is lost.
+                self.count_to(status.last_seq, false);
                 self.status = Some(status);
             }
             ApiEvent::Gap { t } => {

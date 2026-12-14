@@ -23,9 +23,11 @@ beside it. Time runs left to right in the waterfall, one column per row (0.1 s),
 frequency at the top; a strip under it marks received bursts (green, red if a codeword failed),
 sent bursts (yellow) and busy time (grey). The colour scale starts at the noise floor, the
 lowest tenth of the last 5 s of bins, and spans 60 dB: the up and down keys move it, `+` and
-`-` change the span, `a` resets both, `q` quits. Times are seconds on the modem's receive clock.
-If the modem is not there or goes away, it retries every second; a new `Hello` clears the
-waterfall and the constellation and marks the burst log.
+`-` change the span, `a` resets both, `q` quits. Times are seconds on the modem's receive clock,
+at the rate `Hello` gives. If the view falls behind, the status pane counts the events it lost,
+from the gaps in their numbers. If the modem is not there or goes away, it retries every second;
+a new `Hello` clears the waterfall and the constellation, marks the burst log and starts the count
+of lost events from its first `Status`.
 
 `--save FILE` also writes everything the modem sends to a capture, one JSON object per line:
 `{"ms":...,"text":...}` for a message and `{"ms":...,"bin":...}` (base64) for a binary frame,

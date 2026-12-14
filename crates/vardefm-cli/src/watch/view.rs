@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Cell, Paragraph, Row as TableRow, Table, Wrap};
 use ratatui::Frame;
 use vardefm_api::wire::LinkState;
 
-use super::model::{Conn, Entry, Model, RATE};
+use super::model::{Conn, Entry, Model};
 
 /// Display settings the keys change.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,8 +59,8 @@ pub fn draw(f: &mut Frame, model: &Model, opts: &ViewOpts) {
     draw_constellation(f, model, constel);
 }
 
-fn seconds(t: u64) -> String {
-    format!("{:.1}", t as f64 / RATE)
+fn seconds(t: u64, rate: f64) -> String {
+    format!("{:.1}", t as f64 / rate)
 }
 
 fn header(model: &Model) -> Line<'static> {
@@ -88,7 +88,7 @@ fn draw_log(f: &mut Frame, model: &Model, area: Rect) {
         Entry::Rx(rx) => {
             let colour = if rx.cw_ok < rx.ncw { RX_BAD } else { RX_OK };
             TableRow::new(vec![
-                Cell::from(seconds(rx.t.0)),
+                Cell::from(seconds(rx.t.0, model.rate())),
                 Cell::from("RX"),
                 Cell::from(rx.kind.clone()),
                 Cell::from(rx.level.map_or("-".into(), |l| l.to_string())),
@@ -97,7 +97,7 @@ fn draw_log(f: &mut Frame, model: &Model, area: Rect) {
                 Cell::from(format!("{:.1}", rx.peak_dbfs)),
                 Cell::from(""),
                 Cell::from(""),
-                Cell::from(format!("{:.2}", rx.t_end.0.saturating_sub(rx.t.0) as f64 / RATE)),
+                Cell::from(format!("{:.2}", rx.t_end.0.saturating_sub(rx.t.0) as f64 / model.rate())),
             ])
             .style(Style::new().fg(colour))
         }
@@ -105,7 +105,7 @@ fn draw_log(f: &mut Frame, model: &Model, area: Rect) {
             let bytes =
                 if tx.resent_bytes > 0 { format!("{} ({})", tx.bytes, tx.resent_bytes) } else { tx.bytes.to_string() };
             TableRow::new(vec![
-                Cell::from(seconds(tx.t.0)),
+                Cell::from(seconds(tx.t.0, model.rate())),
                 Cell::from(if tx.repeat { "RPT" } else { "TX" }),
                 Cell::from(tx.kind.clone()),
                 Cell::from(tx.level.map_or("-".into(), |l| l.to_string())),
@@ -118,8 +118,10 @@ fn draw_log(f: &mut Frame, model: &Model, area: Rect) {
             ])
             .style(Style::new().fg(TX))
         }
-        Entry::Gap(t) => TableRow::new(vec![Cell::from(seconds(*t)), Cell::from("GAP"), Cell::from("audio lost")])
-            .style(Style::new().fg(Color::Magenta)),
+        Entry::Gap(t) => {
+            TableRow::new(vec![Cell::from(seconds(*t, model.rate())), Cell::from("GAP"), Cell::from("audio lost")])
+                .style(Style::new().fg(Color::Magenta))
+        }
         Entry::Restart { mode } => TableRow::new(vec![Cell::from("----"), Cell::from("NEW"), Cell::from(mode.clone())])
             .style(Style::new().fg(Color::DarkGray)),
     });
@@ -185,7 +187,7 @@ fn status_lines(model: &Model, opts: &ViewOpts, width: usize) -> Vec<Line<'stati
     let dim = Style::new().fg(Color::DarkGray);
     match &model.status {
         Some(s) => {
-            lines.push(Line::raw(format!("t {} s", seconds(s.t.0))));
+            lines.push(Line::raw(format!("t {} s", seconds(s.t.0, model.rate()))));
             lines.push(Line::raw(format!("cpu {:.1}%  tap {:.1}%  step {} ms", s.cpu, s.tap_cpu, s.longest_push_ms)));
             lines.push(Line::raw(format!("overruns {} ({} samples)  gaps {}", s.overruns, s.dropped_frames, s.gaps)));
             lines.push(Line::raw(format!("frames a slow client lost {}", s.client_rows_dropped)));
@@ -225,12 +227,18 @@ fn status_lines(model: &Model, opts: &ViewOpts, width: usize) -> Vec<Line<'stati
         lines.push(Line::styled("not saving: writing the capture failed", red));
         lines.extend(hanging(why, width, WARNING_INDENT).into_iter().map(|l| Line::styled(l, red)));
     }
+    if model.lost_events > 0 {
+        lines.push(Line::styled(
+            format!("events lost {} (this view fell behind)", model.lost_events),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
     if model.unknown > 0 {
         lines.push(Line::styled(format!("messages not understood {}", model.unknown), dim));
     }
     let red = Style::new().fg(Color::Red);
     for (t, code, text) in model.warnings.iter().rev() {
-        lines.push(Line::styled(format!("{} s {code}", seconds(*t)), red.add_modifier(Modifier::BOLD)));
+        lines.push(Line::styled(format!("{} s {code}", seconds(*t, model.rate())), red.add_modifier(Modifier::BOLD)));
         lines.extend(hanging(text, width, WARNING_INDENT).into_iter().map(|l| Line::styled(l, red)));
     }
     lines
@@ -285,6 +293,7 @@ fn draw_waterfall(f: &mut Frame, model: &Model, opts: &ViewOpts, area: Rect) {
 /// Time runs left to right, newest at the right edge, one column per row. Below the spectrum
 /// a strip marks the bursts and busy time, and below that a time scale.
 fn paint_waterfall(buf: &mut Buffer, model: &Model, opts: &ViewOpts, area: Rect) {
+    let rate = model.rate();
     let Some(hello) = &model.hello else { return };
     if area.width <= GUTTER || area.height < 3 {
         return;
@@ -293,7 +302,7 @@ fn paint_waterfall(buf: &mut Buffer, model: &Model, opts: &ViewOpts, area: Rect)
     let spectrum_rows = area.height - 2;
     let width = usize::from(area.width - GUTTER);
     let x0 = area.x + GUTTER;
-    let hop = (RATE / f64::from(fmt.rows_per_s.max(0.1))) as u64;
+    let hop = (rate / f64::from(fmt.rows_per_s.max(0.1))) as u64;
 
     // Frequency labels.
     let top_hz = f32::from(fmt.bins) * fmt.bin_hz;
@@ -321,7 +330,7 @@ fn paint_waterfall(buf: &mut Buffer, model: &Model, opts: &ViewOpts, area: Rect)
         if let Some(c) = marker(model, row.t, row.t + hop) {
             buf.set_string(x, area.y + spectrum_rows, "\u{2588}", Style::new().fg(c));
         }
-        let tick = (row.t as f64 / RATE / TICK_S) as u64;
+        let tick = (row.t as f64 / rate / TICK_S) as u64;
         if last_tick.is_some_and(|last| last != tick) && x + 6 <= area.right() {
             buf.set_string(x, area.y + spectrum_rows + 1, format!("|{:.0}s", tick as f64 * TICK_S), Style::new());
         }
@@ -335,7 +344,7 @@ fn marker(model: &Model, t0: u64, t1: u64) -> Option<Color> {
     let mut found = None;
     for line in model.log.iter().rev().filter(|l| l.session == model.session) {
         match &line.entry {
-            Entry::Tx(tx) if overlaps(tx.t.0, tx.t.0 + (f64::from(tx.air_s) * RATE) as u64) => return Some(TX),
+            Entry::Tx(tx) if overlaps(tx.t.0, tx.t.0 + (f64::from(tx.air_s) * model.rate()) as u64) => return Some(TX),
             Entry::Rx(rx) if overlaps(rx.t.0, rx.t_end.0.max(rx.t.0 + 1)) => {
                 found = Some(if rx.cw_ok < rx.ncw || found == Some(RX_BAD) { RX_BAD } else { RX_OK });
             }
@@ -367,7 +376,7 @@ fn draw_constellation(f: &mut Frame, model: &Model, area: Rect) {
     let frame = &shown.frame;
     let title = match &shown.burst {
         Some(rx) => format!(" {} L{} {:.1} dB {}/{} ", rx.kind, frame.level, rx.snr_db, rx.cw_ok, rx.ncw),
-        None => format!(" L{} at {} s ", frame.level, seconds(shown.t)),
+        None => format!(" L{} at {} s ", frame.level, seconds(shown.t, model.rate())),
     };
     let ideal = ideal_points(frame.bits_per_symbol);
     let outer = ideal.iter().map(|&(i, q)| i.abs().max(q.abs())).fold(1.0, f64::max);
