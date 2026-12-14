@@ -4,13 +4,13 @@
 //! the request head, checks `Host` and `Origin`, and answers it or turns it into a stream. The
 //! `publish_*` methods only put messages in each client's outbox and never wait on a socket, so a
 //! slow client costs that client only: once its outbox is full, what does not fit is dropped and
-//! counted.
+//! counted. Every event carries a number, so a client that lost some sees the gap.
 //!
 //! The API is read-only. A stream client that sends a message is closed with code 1008.
 
 use crate::loopback::LoopbackAddr;
 use crate::waterfall::WaterfallRow;
-use crate::wire::{ApiEvent, Envelope, Hello, Status, StatusSnapshot, StreamHeader, WireTime};
+use crate::wire::{ApiEvent, Envelope, Hello, Numbered, Status, StatusSnapshot, StreamHeader, WireTime};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Cursor, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -63,8 +63,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Outbox {
     events: VecDeque<Utf8Bytes>,
-    /// Events that did not fit since the client last took its outbox.
-    lost_events: u64,
     rows: VecDeque<Bytes>,
     /// The latest status, if it changed since the client last took it.
     status: Option<Utf8Bytes>,
@@ -77,11 +75,21 @@ struct Client {
     outbox: Mutex<Outbox>,
 }
 
+/// Numbering and memory of the events published.
+#[derive(Default)]
+struct Recent {
+    /// Number of the last event published; 0 before the first.
+    seq: u64,
+    /// Recent gaps and warnings, oldest first.
+    core: VecDeque<Numbered>,
+    /// Recent `Vfm...` events, oldest first.
+    vfm: VecDeque<Numbered>,
+}
+
 struct Shared {
     hello: Utf8Bytes,
     status: Mutex<Status>,
-    /// Recent shared events (gaps, warnings) and recent `Vfm...` events, oldest first.
-    recent: Mutex<(VecDeque<ApiEvent>, VecDeque<ApiEvent>)>,
+    recent: Mutex<Recent>,
     clients: Mutex<Vec<Arc<Client>>>,
     client_rows_dropped: AtomicU64,
     stop: AtomicBool,
@@ -131,36 +139,41 @@ impl ApiServer {
     }
 
     /// Replaces the latest counters and sends them to the stream clients. The server fills in
-    /// `client_rows_dropped` itself.
+    /// `client_rows_dropped` and `last_seq` itself.
     pub fn publish_status(&self, mut status: Status) {
+        // Held while the status reaches the outboxes: every event numbered up to `last_seq` is
+        // already in them, and a client is sent its events before its status.
+        let recent = lock(&self.shared.recent);
         status.client_rows_dropped = self.client_rows_dropped();
+        status.last_seq = recent.seq;
         let text = encode(&ApiEvent::Status(status.clone()));
         *lock(&self.shared.status) = status;
         self.each_client(|o| o.status = Some(text.clone()));
     }
 
-    /// Sends an event to the stream clients and keeps it for `GET /v1/status`. A `Status` goes
-    /// to [`publish_status`](Self::publish_status); a `Hello` is the server's own and is ignored.
+    /// Numbers an event, sends it to the stream clients and keeps it for `GET /v1/status`. A
+    /// `Status` goes to [`publish_status`](Self::publish_status); a `Hello` is the server's own
+    /// and is ignored. A client whose outbox is full does not get the event: the gap in the
+    /// numbers it receives tells it so.
     pub fn publish_event(&self, event: ApiEvent) {
         match event {
             ApiEvent::Hello(_) => return,
             ApiEvent::Status(status) => return self.publish_status(status),
             _ => {}
         }
-        let text = encode(&event);
-        {
-            let mut recent = lock(&self.shared.recent);
-            let list = if event.is_vfm() { &mut recent.1 } else { &mut recent.0 };
-            if list.len() == RECENT {
-                list.pop_front();
-            }
-            list.push_back(event);
+        // Held while the event reaches the outboxes, so numbers go out in order whoever publishes.
+        let mut recent = lock(&self.shared.recent);
+        recent.seq += 1;
+        let seq = recent.seq;
+        let text = encode_numbered(seq, &event);
+        let list = if event.is_vfm() { &mut recent.vfm } else { &mut recent.core };
+        if list.len() == RECENT {
+            list.pop_front();
         }
+        list.push_back(Numbered { seq, event });
         self.each_client(|o| {
             if o.events.len() < EVENT_ROOM {
                 o.events.push_back(text.clone());
-            } else {
-                o.lost_events += 1;
             }
         });
     }
@@ -241,9 +254,17 @@ impl Drop for ApiServer {
 }
 
 fn encode(event: &ApiEvent) -> Utf8Bytes {
+    to_text(&Envelope::new(event.clone()))
+}
+
+fn encode_numbered(seq: u64, event: &ApiEvent) -> Utf8Bytes {
+    to_text(&Envelope::numbered(seq, event.clone()))
+}
+
+fn to_text(envelope: &Envelope) -> Utf8Bytes {
     // Serialising these types cannot fail: their maps have string keys and their floats are
     // written finite. An empty message is a smaller harm than a panic.
-    serde_json::to_string(&Envelope::new(event.clone())).unwrap_or_default().into()
+    serde_json::to_string(envelope).unwrap_or_default().into()
 }
 
 fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
@@ -309,7 +330,8 @@ fn serve(mut stream: TcpStream, shared: &Arc<Shared>) {
                 let mut status = lock(&shared.status).clone();
                 status.client_rows_dropped = shared.client_rows_dropped.load(Ordering::Relaxed);
                 let recent = lock(&shared.recent);
-                StatusSnapshot::new(status, recent.0.iter().chain(&recent.1).cloned())
+                status.last_seq = recent.seq;
+                StatusSnapshot::new(status, recent.core.iter().chain(&recent.vfm).cloned())
             };
             let body = serde_json::to_vec(&snapshot).unwrap_or_default();
             respond(&mut stream, "200 OK", "Content-Type: application/json\r\n", &body);
@@ -473,31 +495,40 @@ impl Drop for Leave {
 fn stream_session(mut stream: TcpStream, head: Vec<u8>, shared: &Shared) {
     // Registered before the handshake answer, so the client misses nothing published after it.
     let client = Arc::new(Client::default());
-    {
+    // The number of the last event before the client joined: its first status says so.
+    let joined_seq = {
+        let recent = lock(&shared.recent);
         let mut clients = lock(&shared.clients);
         clients.retain(|c| !lock(&c.outbox).gone);
         if clients.len() >= MAX_CLIENTS {
             drop(clients);
+            drop(recent);
             return respond(&mut stream, "503 Service Unavailable", "", b"");
         }
         clients.push(Arc::clone(&client));
-    }
+        recent.seq
+    };
     let _leave = Leave(Arc::clone(&client));
     let config =
         WebSocketConfig::default().max_message_size(Some(MAX_CLIENT_MESSAGE)).max_frame_size(Some(MAX_CLIENT_MESSAGE));
     let replay = Replay { head: Cursor::new(head), inner: stream };
     let Ok(mut ws) = tungstenite::accept_with_config(replay, Some(config)) else { return };
     // Any error means the client has gone or is too slow; either way the stream ends.
-    let _ = run(&mut ws, &client, shared);
+    let _ = run(&mut ws, &client, shared, joined_seq);
 }
 
-fn run(ws: &mut WebSocket<Replay>, client: &Client, shared: &Shared) -> tungstenite::Result<()> {
+fn run(ws: &mut WebSocket<Replay>, client: &Client, shared: &Shared, joined_seq: u64) -> tungstenite::Result<()> {
     let tcp = &ws.get_ref().inner;
     tcp.set_read_timeout(Some(POLL))?;
     tcp.set_write_timeout(Some(WRITE_TIMEOUT))?;
     ws.write(Message::Text(shared.hello.clone()))?;
+    // A status published since the client joined is newer; otherwise the latest, numbered as of
+    // the join, so that events from before the join do not count as lost.
     let queued = lock(&client.outbox).status.take();
-    let current = queued.unwrap_or_else(|| encode(&ApiEvent::Status(lock(&shared.status).clone())));
+    let current = queued.unwrap_or_else(|| {
+        let status = Status { last_seq: joined_seq, ..lock(&shared.status).clone() };
+        encode(&ApiEvent::Status(status))
+    });
     ws.write(Message::Text(current))?;
     ws.flush()?;
     loop {
@@ -518,24 +549,13 @@ fn run(ws: &mut WebSocket<Replay>, client: &Client, shared: &Shared) -> tungsten
                 if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
             Err(e) => return Err(e),
         }
-        let (events, lost, status, rows) = {
+        let (events, status, rows) = {
             let mut o = lock(&client.outbox);
             let o = &mut *o;
-            (
-                std::mem::take(&mut o.events),
-                std::mem::take(&mut o.lost_events),
-                o.status.take(),
-                std::mem::take(&mut o.rows),
-            )
+            (std::mem::take(&mut o.events), o.status.take(), std::mem::take(&mut o.rows))
         };
-        // Events are lost only while the outbox is full, so the ones taken came before them.
         for text in events {
             ws.write(Message::Text(text))?;
-        }
-        if lost > 0 {
-            let warning =
-                ApiEvent::Warning { code: "events_lagged".to_owned(), text: format!("this client lost {lost} events") };
-            ws.write(Message::Text(encode(&warning)))?;
         }
         if let Some(status) = status {
             ws.write(Message::Text(status))?;
@@ -626,6 +646,9 @@ mod tests {
         assert_eq!(answer(&get("/v1/status", "")), "status");
         assert_eq!(answer(&get("/v1/status?x=1", "")), "status");
         assert_eq!(answer(&get("/v1/stream", "Upgrade: websocket\r\nConnection: Upgrade\r\n")), "stream");
+        // A query string is ignored, so a client may send options this server does not know.
+        assert_eq!(answer(&get("/v1/stream?from=12&x", "Upgrade: websocket\r\nConnection: Upgrade\r\n")), "stream");
+        assert!(answer(&get("/v1/command?x=/v1/status", "")).starts_with("404"));
         assert!(answer(&get("/v1/stream", "")).starts_with("426"));
         assert!(answer(&get("/v1/command", "")).starts_with("404"));
         assert!(answer("POST /v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").starts_with("405"));

@@ -5,26 +5,29 @@ sends and hears, and a waterfall of the received audio. It listens on 127.0.0.1 
 and answers only requests whose `Host` (and `Origin`, if any) is a loopback name, so a web page
 cannot reach it through the browser.
 
-- `GET /v1/status`: the latest `Status`, the last 64 shared events (`recent`) and the last 64
-  vardeFM events (`vfm_recent`), as JSON ([status.schema.json](status.schema.json)).
+- `GET /v1/status`: the latest `Status`, the last 64 gaps and warnings (`recent`) and the last
+  64 burst and busy events (`vfm_recent`), as JSON ([status.schema.json](status.schema.json)).
 - `/v1/stream` (WebSocket): `Hello`, then the latest `Status`, then events and a `Status` every
-  second as JSON text, and waterfall rows and constellations as binary frames. Each text message is one envelope
-  ([envelope.schema.json](envelope.schema.json)). The stream is read-only: a message from the
-  client closes it. At most 8 clients.
+  second as JSON text, and waterfall rows and constellations as binary frames. Each text message
+  is one envelope ([envelope.schema.json](envelope.schema.json)). The stream is read-only: a
+  message from the client closes it with code 1008. At most 8 clients.
+
+Both paths ignore a query string: `/v1/stream?anything` is `/v1/stream`. Options a later version
+adds will come that way, so a client may send them to a server that does not know them.
 
 ## Messages
 
-Shared with other modems that serve this API:
+The core messages ([envelope.schema.json](envelope.schema.json)):
 
-- `Hello`: server, mode (`vardefm-narrow` or `vardefm-wide`) and the waterfall's format.
+- `Hello`: server, mode (`vardefm-narrow` or `vardefm-wide`), the clock rate `rate_hz` and the
+  formats of the binary frames.
 - `Status`: counters, once a second. See below for those vardeFM does not measure.
 - `Gap`: received audio was lost (the computer fell behind) just before sample `t`.
 - `Warning`: something to fix. vardeFM sends `rx_level` (receive level too high or too low,
   at most every 30 s), `tx_watchdog` (a transmission ran far too long and was cut off) and `ptt`
   (keying or unkeying failed).
 
-vardeFM's own ([vardefm-events.schema.json](vardefm-events.schema.json)), which a client that does
-not know them skips:
+The burst and busy messages, named `Vfm...` ([vardefm-events.schema.json](vardefm-events.schema.json)):
 
 - `VfmBurstRx`: a burst decoded. `t` is the first sample after the sender's leader (the start of
   the sync symbols), `t_end` just past its last symbol. A burst that spans a `Gap` rarely decodes;
@@ -32,9 +35,33 @@ not know them skips:
 - `VfmBurstTx`: a burst keyed up, at `t`.
 - `VfmBusy`: the channel turned busy or free, as the host's `BUSY ON` / `BUSY OFF`.
 
-Every time is a sample count on the 48 kHz receive clock, which starts at 0 with the modem. It
-also counts the audio heard while transmitting, which the receiver ignores, and the audio lost
-before a `Gap`, so times of bursts on either side of a transmission or a gap compare directly.
+A client skips a message or a binary frame it does not know, so a later version can add them.
+
+Every time is a sample count on the receive clock, which starts at 0 with the modem and runs at
+`Hello.rate_hz` samples a second (48000 today; read it, do not assume it). It also counts the
+audio heard while transmitting, which the receiver ignores, and the audio lost before a `Gap`,
+so times of bursts on either side of a transmission or a gap compare directly.
+
+### A new Hello
+
+A `Hello` may come at any time on a stream, not only first: for example when the modem changes
+mode. It replaces everything the previous one said. Times after it may start again from 0, and
+the binary frames follow its formats. A client should clear what it drew from the previous
+`Hello`'s times and formats. Event numbers go on across it.
+
+### Event numbers
+
+Every event (`Gap`, `Warning` and the `Vfm...` messages) carries `seq`, its number among the
+events the server has published since it started, from 1. `Hello` and `Status` are not numbered.
+A client that falls behind loses events rather than holding up the modem. It sees a loss as a
+gap in the numbers. Each `Status` carries `last_seq`, the number of the last event published
+before it. A client has received every event up to `last_seq` that it ever will, so it also sees
+events lost at the end of a burst. The first `Status` on a stream counts from the events
+published before the client joined, which are not lost to it.
+
+The two lists of `GET /v1/status` carry the same numbers. A client can fill a gap from them if
+the events are still among the last 64 of their kind, and merge the lists by `seq` to get the
+order the events were published in.
 
 ## Waterfall
 
@@ -48,9 +75,7 @@ the bins. After a `Gap` the next row starts at the first sample after it.
 
 Each received burst with a payload is followed by a binary frame on stream 2 holding its
 equalized payload symbols, so a client can draw the burst's constellation. `Hello` describes
-the frames in `vfm_constellation` (stream, format, scale, most points per frame), a key a
-client of the shared messages ignores. A client skips binary frames whose stream id it does not
-know.
+the frames in `vfm_constellation` (stream, format, scale, most points per frame).
 
 The frame starts with the same 8-byte header as a waterfall row; its `t_low` is the burst's `t`,
 as in its `VfmBurstRx`. Then come 8 bytes: speed level, codewords, scale (the value of 1.0,
@@ -65,7 +90,7 @@ while `--api` is on.
 
 ## Status fields vardeFM does not fill
 
-These are part of the shared `Status`, and vardeFM always sends them as 0 (or `unknown`):
+vardeFM always sends these `Status` fields as 0 (or `unknown`):
 
 | Field | Why |
 |---|---|
