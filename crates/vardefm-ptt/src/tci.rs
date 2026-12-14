@@ -8,13 +8,14 @@
 //! - **One I/O thread owns the socket.** A sync WebSocket cannot be split into read and
 //!   write halves. The thread polls a non-blocking socket, so pings are answered between
 //!   commands. (On Windows a timed-out socket read can leave the next read failing with
-//!   os error 997, so read timeouts are not used.) Commands carry a sequence number, so a
-//!   late answer to an older command is dropped.
+//!   os error 997, so no read timeout is used after the handshake.) Commands carry a
+//!   sequence number, so a late answer to an older command is dropped.
 //! - **Late key.** A `trx:0,true` report while the last command asked for off is unkeyed
 //!   at once, and the state counts as unknown until the next report.
 //! - **Reconnect** in the background, with backoff from 100 ms to `Timing::max_backoff`,
-//!   reset when a report confirms a command. A key while disconnected fails until the next attempt is
-//!   due. An unkey always tries to connect at once.
+//!   reset when a report confirms a command. A key while disconnected fails until the next
+//!   attempt is due. An unkey always tries to connect at once, and an unkey that failed is
+//!   sent again on every background reconnect until a command replaces it.
 //! - **Not known:** whether the server unkeys when the socket closes. Treat this PTT as
 //!   latching: set the rig's time-out timer.
 //!
@@ -119,8 +120,9 @@ impl Ptt for TciPtt {
         let seq = self.seq;
         let stopped = || err(format!("TCI PTT at {}: I/O thread stopped", self.addr));
         self.cmds.as_ref().ok_or_else(stopped)?.send(Cmd { seq, on }).map_err(|_| stopped())?;
-        // The thread always answers: within a connect attempt plus the confirm time.
-        let deadline = Instant::now() + self.timing.connect + self.timing.confirm + Duration::from_secs(1);
+        // The thread always answers, at worst after a background connect attempt that was
+        // already running, a connect attempt of its own and the confirm time.
+        let deadline = Instant::now() + self.timing.connect * 2 + self.timing.confirm + Duration::from_secs(1);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.replies.recv_timeout(left) {
@@ -258,9 +260,16 @@ impl Worker {
             self.expire();
             if self.ws.is_none() && Instant::now() >= self.next_try {
                 self.reconnect();
+                // An unkey that failed while the connection was down is sent again.
+                if self.ws.is_some() && self.want == Some(false) {
+                    let _ = self.send("trx:0,false;");
+                }
             }
         }
+        // Blocking with a short limit, so the Close frame is not dropped on WouldBlock.
         if let Some(mut ws) = self.ws.take() {
+            let _ = ws.get_ref().set_nonblocking(false);
+            let _ = ws.get_ref().set_write_timeout(Some(Duration::from_millis(200)));
             let _ = ws.close(None);
             let _ = ws.flush();
         }
@@ -274,7 +283,11 @@ impl Worker {
         if let Some(p) = self.pending.take() {
             self.reply(p.seq, Err("replaced by a newer PTT command".into()));
         }
-        self.want = Some(c.on);
+        // An unkey counts as wanted even if it cannot be sent now, so that a reconnect sends
+        // it again. A key counts only once it is sent.
+        if !c.on {
+            self.want = Some(false);
+        }
         if self.ws.is_none() {
             // An unkey always tries; a key waits for the backoff.
             if c.on && Instant::now() < self.next_try {
@@ -291,6 +304,7 @@ impl Worker {
             self.reply(c.seq, Err(e));
             return;
         }
+        self.want = Some(c.on);
         if !c.on && self.known == Some(false) {
             self.reply(c.seq, Ok(()));
             return;
@@ -565,13 +579,20 @@ mod tests {
         let (addr, _) = server(move |_, mut ws| {
             burst(&mut ws);
             while let Some(t) = next_text(&mut ws, Duration::from_secs(10)) {
-                l.lock().unwrap().push(t.clone());
+                let n = {
+                    let mut l = l.lock().unwrap();
+                    l.push(t.clone());
+                    l.len()
+                };
                 say(&mut ws, &t.replace("trx:0", "trx:1"));
+                if n == 3 {
+                    say(&mut ws, "trx:1,true;");
+                }
             }
         });
         let mut p = open(&addr).unwrap();
         assert!(p.set(true).is_err());
-        // trx:1,true after our unkey is not a late key of transceiver 0.
+        // trx:1,true after our unkey (the 3rd command) is not a late key of transceiver 0.
         p.set(false).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(cmds(&log), vec!["trx:0,false;", "trx:0,true;", "trx:0,false;"]);
@@ -627,7 +648,8 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 2);
         p.set(true).unwrap();
         p.set(false).unwrap();
-        assert_eq!(cmds(&log), vec!["trx:0,true;", "trx:0,false;"]);
+        // The reconnect repeats the last unkey, as it cannot know whether the rig heard it.
+        assert_eq!(cmds(&log), vec!["trx:0,false;", "trx:0,true;", "trx:0,false;"]);
     }
 
     #[test]
@@ -648,13 +670,52 @@ mod tests {
         let timing = Timing { max_backoff: Duration::from_secs(1), ..fast() };
         let mut p = TciPtt::open_with(&addr, timing).unwrap();
         p.set(false).unwrap();
-        std::thread::sleep(Duration::from_millis(1500));
-        // 100 + 200 + 400 + 800 ms between attempts: about 5 connections, not 15.
+        // Attempts after about 100, 300, 700 and 1500 ms: 4 connections by 1.2 s, not 12.
+        std::thread::sleep(Duration::from_millis(1200));
         let n = count.load(Ordering::SeqCst);
-        assert!((3..=6).contains(&n), "{n} connections");
+        assert!((3..=5).contains(&n), "{n} connections");
+        // The next attempt is about 300 ms away: a key fails without connecting.
+        let e = p.set(true).unwrap_err().to_string();
+        assert!(e.contains("not connected"), "{e}");
+        assert_eq!(count.load(Ordering::SeqCst), n);
+        // An unkey connects at once (and fails, as the server closes).
+        let _ = p.set(false);
+        assert_eq!(count.load(Ordering::SeqCst), n + 1);
+    }
+
+    #[test]
+    fn failed_unkey_is_sent_again_after_a_reconnect() {
+        let log: Log = Default::default();
+        let l = log.clone();
+        let (addr, _) = server(move |i, mut ws| match i {
+            // Confirms the open's unkey and a key, then goes away.
+            0 => {
+                burst(&mut ws);
+                for _ in 0..2 {
+                    let t = next_text(&mut ws, Duration::from_secs(10)).unwrap();
+                    say(&mut ws, &t);
+                }
+                let _ = ws.close(None);
+                let _ = ws.flush();
+            }
+            // Closes at once, so the unkey fails.
+            1 => {
+                let _ = ws.close(None);
+                let _ = ws.flush();
+            }
+            // No connect burst, so no trx report can trigger a late-key unkey.
+            _ => echo(ws, &l),
+        });
+        let mut p = open(&addr).unwrap();
+        p.set(true).unwrap();
+        // Wait until the loss is seen, so the unkey has to connect.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(p.set(false).is_err());
         let t = Instant::now();
-        assert!(p.set(true).is_err());
-        assert!(t.elapsed() < timing.connect + timing.confirm + Duration::from_millis(100));
+        while cmds(&log).is_empty() && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cmds(&log), vec!["trx:0,false;"]);
     }
 
     #[test]
