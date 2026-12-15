@@ -82,6 +82,7 @@ crates/vardefm-tnc     VARA-compatible TCP interface, station logic, sim-pair, r
 crates/vardefm-audio   sound card input/output (cpal)
 crates/vardefm-ptt     PTT: CM108/CM119/AIOC GPIO (after Dire Wolf), serial RTS/DTR, Hamlib rigctld, Linux GPIO
 crates/vardefm-cli     `vardefm` command-line tool
+crates/vardefm-api     read-only monitor API: wire types, loopback addresses, waterfall (wire format in docs/api)
 packaging/             user guide, udev rules, and Apple XCFramework packaging
 ```
 
@@ -155,6 +156,8 @@ find bursts with the matched filter instead of Schmidl-Cox. `sim` and `sweep` al
   calls made from inside callbacks. CI also runs these under Miri when the C ABI or a crate it
   depends on changes
   (see [docs/EMBEDDING.md](docs/EMBEDDING.md)).
+- `crates/vardefm-api/src/wire/tests.rs`: every monitor API message against its JSON Schema
+  in `docs/api/`, including that every key sent is one a schema names.
 - `crates/vardefm-tnc/tests/simpair.rs`: end to end. Two host clients talk over the VARA
   TCP interface through `sim-pair` and transfer 10 kB each way at several signal levels.
   Set `VARDEFM_SIM_VERBOSE=1` to print every transmission.
